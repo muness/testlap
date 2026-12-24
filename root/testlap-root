@@ -1,0 +1,517 @@
+#!/usr/bin/python3 -I
+"""testlap-root install|arm|cancel|remove|status ID: the only part of Testlap that runs through sudo.
+
+install copies the prepared files to root-owned places and checks the copies against the manifest digest the user saw.
+Everything after that uses the copies. The normal kernel, boot image, boot menu and default entry are never written.
+"""
+import argparse
+import fcntl
+import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+
+sys.dont_write_bytecode = True
+
+LAP_ID = re.compile(r"(pr[0-9]{1,7}|rev)-[0-9a-f]{8}")
+FILE_NAME = re.compile(r"(?:[A-Za-z0-9_-][A-Za-z0-9._+-]*/)*[A-Za-z0-9_-][A-Za-z0-9._+-]*")
+MIB = 1 << 20
+SMALL = 16 * MIB        # lap.json and the baseline
+MODULES_MAX = 2048 * MIB
+BOOT_RESERVE = 32 * MIB
+ESP_RESERVE = 8 * MIB
+WANTS = ("multi-user.target.wants", "sysinit.target.wants")    # where the units are switched on
+
+ROOT = Path("/")
+
+
+class Refuse(Exception):
+    """The message is shown to the user as it is."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Refuse(reason)
+
+
+class Paths:
+    def __init__(self, lap_id):
+        require(LAP_ID.fullmatch(lap_id), f"not a lap name: {lap_id}")
+        self.id = lap_id
+        self.lib = ROOT / "usr/local/lib/testlap" / lap_id
+        self.state = ROOT / "var/lib/testlap" / lap_id
+        self.note = self.state / "install.json"     # first thing written and last thing removed
+        self.results = self.state / "results"
+        self.uki = ROOT / f"boot/testlap-{lap_id}.efi"
+        self.units = ROOT / "etc/systemd/system"
+        self.keep = self.units / f"linux-modules-cleanup.service.d/50-testlap-{lap_id}.conf"
+        self.unpacked = ROOT / f"usr/lib/modules/.testlap-{lap_id}"
+
+    def modules(self, release):
+        require(re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._+~-]{0,63}", release), f"not a kernel release: {release!r}")
+        return ROOT / "usr/lib/modules" / release
+
+    def read_note(self):
+        return json.loads(self.note.read_bytes()) if self.note.exists() else None
+
+    def lap(self):
+        return json.loads((self.lib / "lap.json").read_bytes())
+
+    def used(self):
+        return any((self.state / n).exists() for n in ("returned.json", "called-off.json", "started"))
+
+
+# --- Small helpers ---
+
+def sync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write(path, data):
+    """Write a file in one step: after a power cut it is the old one or the new one."""
+    fresh = path.with_name(path.name + ".new")
+    with open(fresh, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(fresh, path)
+    sync(path.parent)
+
+
+def write_json(path, data):
+    write(path, (json.dumps(data, indent=1) + "\n").encode())
+
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def open_plain(path):
+    """Open a file the user named. Not a link, a device or a pipe."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as problem:
+        raise Refuse(f"{path} cannot be read: {problem.strerror}") from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise Refuse(f"{path} is not a plain file.")
+    return open(fd, "rb")
+
+
+def read_small(path):
+    with open_plain(path) as f:
+        data = f.read(SMALL + 1)
+    require(len(data) <= SMALL, f"{path} is too large.")
+    return data
+
+
+def program(name, *argv):
+    done = subprocess.run([str(ROOT / "usr/bin" / name), *map(str, argv)], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True)
+    words = (done.stderr or done.stdout).strip().splitlines()
+    require(done.returncode == 0, f"{name} failed: {words[-1] if words else done.returncode}")
+
+
+def free(path):
+    room = os.statvfs(path)
+    return room.f_bavail * room.f_frsize
+
+
+def text(path):
+    try:
+        return (ROOT / path).read_bytes().decode("utf-8", "replace").rstrip("\0\n")
+    except OSError:
+        return ""
+
+
+def boot_id():
+    return text("proc/sys/kernel/random/boot_id")
+
+
+def boot_part(paths):
+    """The installed testlap-boot, as a module: it owns the marker functions."""
+    loader = SourceFileLoader("testlap_boot", str(paths.lib / "testlap-boot"))
+    module = module_from_spec(spec_from_loader("testlap_boot", loader))
+    loader.exec_module(module)
+    return module
+
+
+def package(paths):
+    """Import Testlap's own modules from the checked copy, never from the user's folder."""
+    if str(paths.lib) not in sys.path:
+        sys.path.insert(0, str(paths.lib))
+    from testlap import bundle, common, machine
+    return bundle, common, machine
+
+
+# --- install ---
+
+def take_bundle(source, target, manifest):
+    """Copy the bundle and check the copy. Returns the manifest's contents."""
+    data = read_small(source / "lap.json")
+    require(hashlib.sha256(data).hexdigest() == manifest, "The prepared files changed after you approved them. "
+                                                          "Prepare the lap again.")
+    lap = json.loads(data)
+    for name in lap["files"]:
+        require(FILE_NAME.fullmatch(name) and name != "lap.json", f"The manifest names a file outside the lap: {name!r}")
+    shutil.rmtree(target, ignore_errors=True)
+    target.mkdir(mode=0o700)
+    (target / "lap.json").write_bytes(data)
+    for name, wanted in lap["files"].items():
+        (target / name).parent.mkdir(parents=True, exist_ok=True)
+        with open_plain(source / name) as src, open(target / name, "xb") as out:
+            shutil.copyfileobj(src, out, MIB)
+        require(digest(target / name) == wanted, f"{name} changed after you approved it. Prepare the lap again.")
+    return lap
+
+
+def unpack_modules(archive, release, target):
+    """Only plain files and folders below lib/modules/<release>, whatever the archive says."""
+    target.mkdir(mode=0o755)
+    total = 0
+    zstd = subprocess.Popen([str(ROOT / "usr/bin/zstd"), "-dc", str(archive)], stdout=subprocess.PIPE)
+    try:
+        with tarfile.open(fileobj=zstd.stdout, mode="r|") as tar:
+            for entry in tar:
+                parts = PurePosixPath(entry.name).parts
+                if entry.isdir() and parts == ("lib", "modules", release)[:len(parts)]:
+                    continue
+                require(parts[:3] == ("lib", "modules", release) and ".." not in parts and (entry.isreg() or entry.isdir()),
+                        f"The build's modules hold something unexpected: {entry.name}")
+                path = target.joinpath(*parts[3:])
+                if entry.isdir():
+                    path.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    continue
+                total += entry.size
+                require(total <= MODULES_MAX, "The build's modules are too large.")
+                path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                with open(path, "xb") as out:
+                    shutil.copyfileobj(tar.extractfile(entry), out, MIB)
+    except tarfile.TarError as problem:
+        raise Refuse(f"The build's modules cannot be unpacked: {problem}") from None
+    finally:
+        zstd.stdout.close()
+        code = zstd.wait()
+    require(code == 0 and (target / "modules.dep").is_file(), "The build's modules are incomplete.")
+
+
+def same_mac(old, new):
+    keys = ("mount", "partuuid", "partnum", "fstype")
+    return (all(old[k] == new[k] for k in ("board", "soc", "boot_security")) and new["esp"] and new["boot"]
+            and all(old[p][k] == new[p][k] for p in ("esp", "boot") for k in keys))
+
+
+def detect(machine, profile):
+    found = machine.detect(ROOT, profile["trial_path"], profile["loader"]["aura"], profile["loader"]["uboot"])
+    require(same_mac(profile, found), "This Mac's disk or boot setup is not what it was when the lap was prepared. "
+                                      "Run: testlap onboard, and prepare the lap again.")
+    return found
+
+
+def install(paths, source, manifest):
+    note = paths.read_note()
+    if note and note["complete"]:
+        require(not paths.used(), f"{paths.id} has had its lap. To run it again: testlap remove {paths.id}, "
+                                  f"then testlap run {paths.id}")
+        require(note["manifest"] == manifest, f"Another build of {paths.id} is installed. First: testlap remove {paths.id}")
+        print(f"{paths.id} is already installed.")
+        return
+    if note:
+        clear(paths)    # what an interrupted install left
+    require(not text("proc/device-tree/chosen/testlap,lap"), "This Mac is in the middle of a lap. Wait until it has restarted.")
+    for path in (paths.lib, paths.uki):
+        require(not path.exists(), f"{path} is in the way, and Testlap did not put it there.")
+
+    paths.state.mkdir(mode=0o755, parents=True, exist_ok=True)
+    number = 1
+    while paths.results.exists():    # of an earlier installation: never written over
+        old = paths.state / f"results-{number}"
+        if not old.exists():
+            paths.results.rename(old)
+        number += 1
+    group = int(os.environ.get("SUDO_GID", os.getegid()))
+    note = {"manifest": manifest, "complete": False, "release": None, "uki": None}
+    write_json(paths.note, note)
+    try:
+        install_files(paths, source, manifest, note, group)
+    except BaseException:
+        clear(paths)
+        raise
+    print(f"{paths.id} is installed. It does not start until it is armed.")
+
+
+def install_files(paths, source, manifest, note, group):
+    copy, work = paths.state / "bundle", paths.state / "work"
+    lap = take_bundle(source, copy, manifest)
+    release = lap["release"]
+    require(lap["id"] == paths.id and lap["schema"] == 1, "The manifest is for another lap.")
+    paths.lib.mkdir(mode=0o755, parents=True)
+    shutil.copytree(copy / "testlap", paths.lib / "testlap")
+    shutil.copyfile(copy / "testlap-boot", paths.lib / "testlap-boot")
+    shutil.copyfile(copy / "lap.json", paths.lib / "lap.json")
+
+    bundle, common, machine = package(paths)
+    try:
+        found = detect(machine, lap["machine"])
+        problems = machine.problems(found)
+        require(not problems, " ".join(problems))
+
+        modules = paths.modules(release)
+        require(not modules.exists(), f"A kernel called {release} is already installed. Testlap leaves it alone.")
+        shutil.rmtree(paths.unpacked, ignore_errors=True)
+        unpack_modules(copy / "modules.tar.zst", release, paths.unpacked)
+        os.sync()
+        note["release"] = release    # from here on the module folder is ours to remove
+        write_json(paths.note, note)
+        os.rename(paths.unpacked, modules)
+        program("depmod", release)
+
+        work.mkdir(mode=0o700)
+        print("Making the initramfs…", flush=True)
+        bundle.initramfs(release, work / "initrd", ROOT)
+        (work / "uname").write_text(release)
+        parts = {".uname": work / "uname", ".osrel": ROOT / "etc/os-release", ".cmdline": copy / "cmdline",
+                 ".linux": copy / "Image", ".initrd": work / "initrd"}
+        bundle.assemble_uki(ROOT / machine.STUB[1:], parts, work / "uki", ROOT / machine.OBJCOPY[1:])
+    except common.Refuse as problem:
+        raise Refuse(str(problem)) from None
+    require(free(paths.uki.parent) >= (work / "uki").stat().st_size + BOOT_RESERVE, "/boot is too full for the test kernel.")
+    note["uki"] = digest(work / "uki")
+    write_json(paths.note, note)
+    fresh = paths.uki.with_name(paths.uki.name + ".new")
+    shutil.copyfile(work / "uki", fresh)
+    sync(fresh)
+    os.replace(fresh, paths.uki)
+    sync(paths.uki.parent)
+    require(digest(paths.uki) == note["uki"], "The test kernel could not be written to /boot correctly.")
+    shutil.copyfile(copy / "stage2.bin", paths.state / "stage2.bin")
+
+    paths.results.mkdir()
+    for path, mode in ((paths.state, 0o750), (paths.results, 0o2750)):
+        if os.geteuid() == 0:
+            os.chown(path, 0, group)
+        path.chmod(mode)
+    (paths.state / "once").touch()
+    write_units(paths, copy / "units", found["esp"]["mount"])
+    shutil.rmtree(copy)
+    shutil.rmtree(work)
+    os.sync()
+    note["complete"] = True
+    write_json(paths.note, note)
+
+
+def write_units(paths, units, esp_mount):
+    require(re.fullmatch(r"/[A-Za-z0-9._/-]*", esp_mount), f"The EFI partition is mounted at an unusual place: {esp_mount}")
+    # Arch deletes module folders that no package owns, at every start. Wait until this lap has run.
+    paths.keep.parent.mkdir(parents=True, exist_ok=True)
+    write(paths.keep, f"[Unit]\nConditionPathExists=!/var/lib/testlap/{paths.id}/once\n".encode())
+    for source in sorted(units.glob("testlap-*.service")):
+        body = source.read_text().replace("@ID@", paths.id).replace("@ESP@", esp_mount)
+        unit = paths.units / source.name.replace("testlap-", f"testlap-{paths.id}-", 1)
+        write(unit, body.encode())
+        wants = paths.units / (re.search(r"^WantedBy=(\S+)$", body, re.M)[1] + ".wants")
+        require(wants.name in WANTS, f"{source.name} starts at an unexpected point.")
+        wants.mkdir(exist_ok=True)
+        (wants / unit.name).symlink_to(f"../{unit.name}")
+    program("systemctl", "daemon-reload")
+
+
+# --- arm and cancel ---
+
+def arm(paths, baseline):
+    note = paths.read_note()
+    require(note and note["complete"], f"{paths.id} is not installed.")
+    require(not (paths.state / "pending.json").exists(), f"{paths.id} is already armed. Restart, or: testlap cancel {paths.id}")
+    require(not paths.used() and (paths.state / "once").exists(),
+            f"{paths.id} has had its lap. To run it again: testlap remove {paths.id}, then testlap run {paths.id}")
+    others = [p.parent.name for p in (ROOT / "var/lib/testlap").glob("*/pending.json")]
+    require(not others, f"{', '.join(others)} is waiting for a restart. Restart, or cancel it first.")
+
+    lap = paths.lap()
+    _, common, machine = package(paths)
+    try:
+        found = detect(machine, lap["machine"])
+        trial_path = machine.check_trial_path(lap["machine"]["trial_path"])
+    except common.Refuse as problem:
+        raise Refuse(str(problem)) from None
+    require(not found["running_lap"], "This Mac is in the middle of a lap. Wait until it has restarted.")
+    require(found["loader"]["takes_trials"], "This Mac's Aura cannot try a boot image once and go back.")
+    require(paths.uki.is_file() and digest(paths.uki) == note["uki"]
+            and (paths.modules(lap["release"]) / "modules.dep").is_file(),
+            f"The test kernel is damaged. Run: testlap remove {paths.id}, then testlap run {paths.id}")
+
+    boot = boot_part(paths)
+    esp = ROOT / found["esp"]["mount"][1:]
+    # U-Boot would use the settings saved there instead of the lap's, and start something else.
+    require(not (esp / "uboot.env").exists(), "U-Boot has saved settings on the EFI partition (uboot.env). "
+                                              "A lap cannot be started while they are there.")
+    marker = boot.read_marker(esp)
+    require(marker is None or len(marker) <= 4096, "The boot marker aura-try on the EFI partition is not a marker.")
+    require(marker is None or not marker.startswith(b"armed"),
+            "Another one-time start is already set up for the next restart. Restart first, then try again.")
+    trial = esp / trial_path
+    fresh = trial.with_name(trial.name + ".new")
+    require(trial.parent.is_dir(), f"The EFI partition has no folder for {trial_path}. Choose another with testlap onboard --trial-path.")
+    require(not trial.exists() and not fresh.exists(), f"{trial_path} on the EFI partition is in use by something else.")
+    stage2 = paths.state / "stage2.bin"
+    wanted = lap["files"]["stage2.bin"]
+    require(free(esp) >= stage2.stat().st_size + ESP_RESERVE, "The EFI partition is too full for the trial boot image.")
+
+    facts = json.loads(read_small(baseline)) if baseline else None
+    require(facts is None or isinstance(facts, dict), "The baseline is not what Testlap writes.")
+    if facts is not None:
+        write_json(paths.state / "baseline.json", facts)
+    # From here until the last step the marker is the old one, so a power cut leads to the normal system. The note
+    # tells return and cancel what to clean up.
+    write_json(paths.state / "pending.json", {
+        "boot_id": boot_id(), "esp": found["esp"]["partuuid"], "trial_path": trial_path,
+        "marker": None if marker is None else marker.hex()})
+    this = boot.Lap(paths.id, ROOT)
+    try:
+        shutil.copyfile(stage2, fresh)
+        sync(fresh)
+        os.replace(fresh, trial)
+        sync(trial.parent)
+        require(digest(trial) == wanted, "The trial boot image could not be written to the EFI partition correctly.")
+        os.sync()
+        boot.write_marker(esp, marker, boot.armed(trial_path))
+    except Exception as problem:
+        boot.put_back(this, called_off=True)
+        raise Refuse(f"{paths.id} is not armed: {problem}") from None
+    print(f"{paths.id} is armed for the next restart.")
+
+
+def cancel(paths):
+    pending = paths.state / "pending.json"
+    require(pending.exists(), f"{paths.id} is not armed, so there is nothing to cancel.")
+    boot = boot_part(paths)
+    lap = boot.Lap(paths.id, ROOT)
+    require(not lap.is_running(), f"{paths.id} is running. It restarts by itself.")
+    # After a restart it is no longer the user who calls it off: the lap had its chance, and that is recorded.
+    same_start = json.loads(pending.read_bytes())["boot_id"] == boot_id()
+    try:
+        boot.put_back(lap, called_off=same_start)
+    except OSError as problem:
+        raise Refuse(f"Could not put the boot marker back: {problem}") from None
+    print("The next start is your normal system.")
+
+
+# --- remove ---
+
+def clear(paths):
+    """Delete everything but the results. Each step can be repeated; the note goes last."""
+    note = paths.read_note()
+    wants = [p for d in paths.units.glob("*.wants") for p in d.glob(f"testlap-{paths.id}-*.service")]
+    units = [*wants, *paths.units.glob(f"testlap-{paths.id}-*.service*"), *paths.keep.parent.glob(paths.keep.name + "*")]
+    for path in units:
+        path.unlink()
+    remove_empty(paths.keep.parent, *(paths.units / name for name in WANTS))
+    program("systemctl", "daemon-reload")
+    for path in (paths.uki, paths.uki.with_name(paths.uki.name + ".new")):
+        path.unlink(missing_ok=True)
+    folders = [paths.unpacked, paths.lib]
+    if note["release"]:
+        # The second is where Arch's clean-up puts a module folder that no package owns.
+        folders += [paths.modules(note["release"]), ROOT / "usr/lib/modules/.old" / note["release"]]
+    for path in folders + [p for p in paths.state.iterdir() if p.is_dir() and not p.name.startswith("results")]:
+        if path.exists():
+            shutil.rmtree(path)
+    remove_empty(paths.results)
+    for path in paths.state.iterdir():
+        if not path.is_dir() and path != paths.note:
+            path.unlink()
+    remove_empty(paths.lib.parent)
+    os.sync()
+    paths.note.unlink()
+    remove_empty(paths.state, paths.state.parent)
+
+
+def remove_empty(*folders):
+    for path in folders:
+        if path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
+
+
+def remove(paths):
+    note = paths.read_note()
+    if not note:    # a power cut at the very start of install, or end of remove, can leave these
+        paths.note.with_name(paths.note.name + ".new").unlink(missing_ok=True)
+        remove_empty(paths.state, paths.state.parent)
+    require(note, f"{paths.id} is not installed.")
+    require(text("proc/device-tree/chosen/testlap,lap") != paths.id
+            and (not note["release"] or text("proc/sys/kernel/osrelease") != note["release"]),
+            f"{paths.id}'s kernel is running. Restart into your normal system first.")
+    require(not (paths.state / "pending.json").exists(), f"{paths.id} is armed. First: testlap cancel {paths.id}")
+    clear(paths)
+    print(f"{paths.id} is removed." + (f" Its results are in {paths.results}." if paths.results.is_dir() else ""))
+
+
+def status(paths):
+    note = paths.read_note()
+    if not note:
+        state = "not installed"
+    elif not note["complete"]:
+        state = "only partly installed; testlap run finishes it, testlap remove clears it"
+    elif text("proc/device-tree/chosen/testlap,lap") == paths.id:
+        state = "running"
+    elif (paths.state / "pending.json").exists():
+        state = "armed for the next restart"
+    elif (paths.state / "called-off.json").exists():
+        state = "called off"
+    else:
+        state = "done" if paths.used() else "installed, not armed"
+    print(f"{paths.id}: {state}")
+
+
+def main(argv=None):
+    global ROOT
+    parser = argparse.ArgumentParser(prog="testlap-root", description=__doc__.splitlines()[0])
+    parser.add_argument("command", choices=("install", "arm", "cancel", "remove", "status"))
+    parser.add_argument("id")
+    parser.add_argument("--bundle", type=Path)
+    parser.add_argument("--manifest")
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--root", type=Path, default=Path("/"), help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    os.umask(0o022)
+    try:
+        if args.root != Path("/"):
+            require(os.geteuid() != 0, "--root is for tests, which do not run as root.")
+        else:
+            require(os.geteuid() == 0, "This part needs root. Use the testlap command, which asks for your password.")
+        ROOT = args.root
+        paths = Paths(args.id)
+        lock = os.open(ROOT / "var/lib", os.O_RDONLY | os.O_DIRECTORY)    # one at a time
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if args.command == "install":
+                require(args.bundle and re.fullmatch(r"[0-9a-f]{64}", args.manifest or ""),
+                        "install needs --bundle and --manifest.")
+                install(paths, args.bundle, args.manifest)
+            elif args.command == "arm":
+                arm(paths, args.baseline)
+            else:
+                {"cancel": cancel, "remove": remove, "status": status}[args.command](paths)
+        finally:
+            os.close(lock)
+    except (Refuse, OSError) as problem:
+        print(f"testlap: {problem}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

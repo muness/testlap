@@ -1,0 +1,14 @@
+# KillMode=process: the process that forces a stuck restart has to outlive this unit.
+[Unit]
+Description=Testlap: run the checks of lap @ID@ and restart
+ConditionPathExists=/proc/device-tree/chosen/testlap,lap
+RequiresMountsFor=/usr/local/lib/testlap /var/lib/testlap
+After=testlap-@ID@-return.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I /usr/local/lib/testlap/@ID@/testlap-boot lap @ID@
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

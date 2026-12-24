@@ -1,0 +1,14 @@
+# Started early and tied to nothing else, so that it also ends a lap that stops in emergency mode or while shutting down.
+[Unit]
+Description=Testlap: restart at the time limit of lap @ID@
+DefaultDependencies=no
+ConditionPathExists=/proc/device-tree/chosen/testlap,lap
+RequiresMountsFor=/usr/local/lib/testlap /var/lib/testlap
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I /usr/local/lib/testlap/@ID@/testlap-boot alarm @ID@
+KillMode=process
+
+[Install]
+WantedBy=sysinit.target

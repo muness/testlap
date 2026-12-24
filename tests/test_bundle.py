@@ -1,0 +1,203 @@
+import gzip
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest import mock
+
+from testlap import bundle
+from testlap.common import Refuse, sha256
+
+# The built-in environment of the packaged U-Boot, byte for byte.
+STOCK = (b"bootcmd=bootflow scan -b\0bootdelay=0\0baudrate=115200\0preboot=usb start\0loadaddr=0x0\0arch=arm\0cpu=armv8\0"
+         b"board=mac\0board_name=mac\0vendor=apple\0soc=apple\0usb_ignorelist=0x1050:*,\0mtdids=\0mtdparts=\0"
+         b"boot_targets=nvme usb\0silent=1\0stderr=vidconsole,serial\0stdin=serial,usbkbd,spikbd,mtpkbd\0"
+         b"stdout=vidconsole,serial\0\0")
+HEAD = b"code".ljust(0x38, b"\0") + b"ARM\x64" + b"more code\0" + bundle.STOCK_LOAD + b"; fi\0"
+UBOOT = HEAD + STOCK + b"\0" + b"0123456789ABCDEF"
+AURA = b"\0" * 64 + b"##aura_ver##1.0.0b18-gabcdef12\0" + b"STACKBOT"
+LAP, COMMIT = "pr7648-0123abcd", "0123abcd" + "0" * 32
+LONGEST = "pr1234567-12345678"
+RELEASE = "7.4.0-testlap-0123abcd"
+
+
+def device_tree(names=b"apple,j999\0apple,t6099\0apple,arm-platform\0"):
+    return struct.pack(">II", 0xd00dfeed, 8 + len(names)) + names
+
+
+def settings(uboot):
+    """The environment as U-Boot reads it: up to the first empty entry."""
+    start = uboot.index(b"bootcmd=")
+    return dict(e.split(b"=", 1) for e in uboot[start:uboot.index(b"\0\0", start)].split(b"\0"))
+
+
+class UBootTest(unittest.TestCase):
+    def test_only_the_start_command_changes(self):
+        for lap, number in ((LAP, 5), (LONGEST, 128)):
+            made = bundle.edit_uboot(UBOOT, lap, number)
+            self.assertEqual(len(made), len(UBOOT))
+            self.assertEqual((made[:len(HEAD)], made[len(HEAD) + len(STOCK):]), (HEAD, UBOOT[len(HEAD) + len(STOCK):]))
+            before, after = settings(UBOOT), settings(made)
+            self.assertTrue(set(before) - set(after) <= set(bundle.SPARE))
+            self.assertEqual({k: v for k, v in after.items() if k != b"bootcmd"},
+                             {k: before[k] for k in after if k != b"bootcmd"})
+
+    def test_the_start_command(self):
+        # Partition 10 is "a" to U-Boot: "10" would be partition 16.
+        self.assertEqual(settings(bundle.edit_uboot(UBOOT, LAP, 10))[b"bootcmd"],
+                         b"load nvme 0:a ${kernel_addr_r} /testlap-pr7648-0123abcd.efi && "
+                         b"bootefi ${kernel_addr_r} ${fdtcontroladdr}; reset")
+
+    def test_newer_stock_uboot(self):
+        made = bundle.edit_uboot(UBOOT.replace(b"bootflow scan -b", b"run aurora_boot"), LONGEST, 128)
+        self.assertIn(b"testlap-" + LONGEST.encode(), settings(made)[b"bootcmd"])
+
+    def test_unknown_uboots_are_refused(self):
+        for name, uboot in {
+                "two environments": UBOOT + STOCK, "none": HEAD, "another command": UBOOT.replace(b"scan -b", b"scan -l"),
+                "longer command": UBOOT.replace(b"scan -b\0", b"scan -b; reset\0"), "no EFI loader": UBOOT.replace(b"bootefi", b"booting"),
+                "compressed": gzip.compress(UBOOT), "a name twice": UBOOT.replace(b"cpu=armv8", b"arch=armv8"),
+                "no room": HEAD + STOCK.replace(b"usb_ignorelist", b"other").replace(b"boot_targets=nvme usb\0", b"")
+                .replace(b"board_name=mac\0", b"").replace(b"vendor=apple\0", b"")}.items():
+            with self.assertRaises(Refuse, msg=name):
+                bundle.edit_uboot(uboot, LONGEST, 128)
+
+
+class Stage2Test(unittest.TestCase):
+    def test_layout(self):
+        tree = device_tree()
+        image = bundle.compose_stage2(AURA, tree, UBOOT, ["display=2560x1440"], LAP, 5)
+        self.assertTrue(image.startswith(AURA + tree + b"\x1f\x8b"))
+        lines = f"display=2560x1440\nchosen.testlap,lap={LAP}\n".encode()
+        self.assertTrue(image.endswith(lines))
+        self.assertEqual(gzip.decompress(image[len(AURA + tree):-len(lines)]), bundle.edit_uboot(UBOOT, LAP, 5))
+
+    def test_refusals(self):
+        good = dict(aura=AURA, dtb=device_tree(), uboot=UBOOT, config_lines=[], lap_id=LAP, partnum=5)
+        for change in ({"aura": AURA + device_tree()}, {"aura": b"m1n1"}, {"dtb": device_tree()[:-1]}, {"dtb": b""},
+                       {"config_lines": ["display=1\nboot=x"]}, {"lap_id": "pr1-0123abcd;reset"}, {"partnum": 0}):
+            with self.assertRaises(Refuse, msg=change):
+                bundle.compose_stage2(**{**good, **change})
+        with mock.patch.object(bundle, "STAGE2_MAX", 64), self.assertRaisesRegex(Refuse, "At most 16 MB"):
+            bundle.compose_stage2(**good)
+
+
+class MakeTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        top = Path(folder.name)
+        self.lap = top / LAP
+        self.put(self.lap / "build/Image", b"MZ".ljust(0x38, b"\0") + b"ARM\x64Linux version " + RELEASE.encode() + b" (gcc)")
+        self.put(self.lap / "build/modules.tar.zst", b"modules")
+        self.put(self.lap / "build/board.dtb", device_tree())
+        self.built = {"commit": COMMIT, "built_commit": COMMIT, "release": RELEASE, "origin": "ci", "run_url": "https://example.org/1"}
+        self.put(self.lap / "build/build.json", json.dumps(self.built).encode())
+        self.put(self.lap / "plan.json", json.dumps({"checks": ["health"], "source": {
+            "repo": "o/r", "pr": 7648, "commit": COMMIT, "title": "t", "base": "1" * 40, "files": ["a.c"]}}).encode())
+        self.put(top / "root/testlap-boot", b"#!/usr/bin/python3\n")
+        self.put(top / "root/testlap-lap.service", b"[Unit]\n")
+        self.put(top / "aura.bin", AURA)
+        self.put(top / "u-boot.bin", UBOOT)
+        patch = mock.patch.object(bundle, "ROOT_PARTS", top / "root")
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.machine = {"board": "apple,j999", "soc": "apple,t6099", "boot": {"partnum": 5},
+                        "loader": {"aura": str(top / "aura.bin"), "uboot": str(top / "u-boot.bin"), "config_lines": []},
+                        "normal": {"release": "7.4.0-normal", "cmdline": "root=UUID=1 quiet"}}
+
+    def put(self, path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def make(self):
+        return bundle.make(self.lap, self.machine, 300)
+
+    def refused(self, words):
+        with self.assertRaisesRegex(Refuse, words):
+            self.make()
+        self.assertFalse((self.lap / "bundle").exists())
+
+    def test_the_manifest_covers_every_file(self):
+        digest = self.make()
+        made = self.lap / "bundle"
+        self.assertEqual(digest, sha256(made / "lap.json"))
+        data = json.loads((made / "lap.json").read_bytes())
+        on_disk = {str(p.relative_to(made)): sha256(p) for p in made.rglob("*") if p.is_file() and p.name != "lap.json"}
+        self.assertEqual(data["files"], on_disk)
+        self.assertLessEqual({"Image", "modules.tar.zst", "stage2.bin", "cmdline", "testlap-boot",
+                              "units/testlap-lap.service", "testlap/common.py"}, set(on_disk))
+        self.assertEqual((data["id"], data["limit"], data["release"], data["checks"]), (LAP, 300, RELEASE, ["health"]))
+        self.assertEqual((data["source"]["commit"], data["source"]["origin"]), (COMMIT, "ci"))
+        self.assertEqual((made / "cmdline").read_text(), "root=UUID=1 quiet panic=10 watchdog.open_timeout=180\n")
+
+    def test_making_it_again_replaces_it(self):
+        first = self.make()
+        self.put(self.lap / "bundle/left-over", b"")
+        self.assertEqual(self.make(), first)
+        self.assertFalse((self.lap / "bundle/left-over").exists())
+
+    def test_another_commit(self):
+        for key in ("commit", "built_commit"):
+            self.put(self.lap / "build/build.json", json.dumps({**self.built, key: "f" * 40}).encode())
+            self.refused("not of the commit you chose")
+
+    def test_a_device_tree_for_another_mac(self):
+        self.put(self.lap / "build/board.dtb", device_tree(b"apple,j998\0apple,t6099\0"))
+        self.refused("not for this Mac")
+
+    def test_a_kernel_that_is_not_the_named_release(self):
+        self.put(self.lap / "build/build.json", json.dumps({**self.built, "release": "7.4.0-testlap"}).encode())
+        self.refused("does not call itself")
+
+    def test_releases_that_would_touch_the_normal_system(self):
+        for release in ("../../etc", "7.4.0-1-ARCH"):
+            self.put(self.lap / "build/build.json", json.dumps({**self.built, "release": release}).encode())
+            self.refused("cannot install next to your own")
+
+
+def program(*sections, align=4096):
+    """A minimal 64-bit EFI program: (name, address, contents)."""
+    optional = struct.pack("<H22xQI", 0x20b, 0x10000, align).ljust(240, b"\0")
+    head = b"MZ".ljust(0x3c, b"\0") + struct.pack("<I", 64) + b"PE\0\0" + struct.pack("<HH12xHH", 0xaa64, len(sections), 240, 0)
+    table, body, offset = b"", b"", len(head) + 240 + 40 * len(sections)
+    for name, address, data in sections:
+        table += struct.pack("<8sIIII16x", name, len(data), address, len(data), offset + len(body))
+        body += data
+    return head + optional + table + body
+
+
+class UkiTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        self.stub, self.out = self.dir / "stub", self.dir / "out"
+        self.stub.write_bytes(program((b".text", 0x2000, b"x" * 0x1234)))
+        self.parts = {".cmdline": self.dir / "cmdline", ".linux": self.dir / "linux"}
+        self.parts[".cmdline"].write_bytes(b"quiet\n")
+        self.parts[".linux"].write_bytes(b"k" * 5000)
+
+    def test_sections_follow_the_stub_without_overlap(self):
+        argv = []
+        made = program((b".cmdline", 0x4000, b"quiet\n"), (b".linux", 0x5000, b"k" * 5000))
+        with mock.patch.object(bundle, "run", lambda *a: (argv.extend(map(str, a)), self.out.write_bytes(made))):
+            bundle.assemble_uki(self.stub, self.parts, self.out)
+        self.assertEqual([a for a in argv if "=0x" in a], [".cmdline=0x14000", ".linux=0x15000"])
+
+    def test_a_section_that_was_cut_short(self):
+        made = program((b".cmdline", 0x4000, b"quiet\n"), (b".linux", 0x5000, b"k" * 4096))
+        with mock.patch.object(bundle, "run", lambda *a: self.out.write_bytes(made)):
+            with self.assertRaisesRegex(Refuse, "did not store .linux"):
+                bundle.assemble_uki(self.stub, self.parts, self.out)
+
+    def test_an_unsupported_distribution(self):
+        self.assertIsNone(bundle.initramfs_tool(self.dir))
+        with mock.patch.object(bundle, "initramfs_tool", return_value=None), \
+                self.assertRaisesRegex(Refuse, "cannot make an initramfs on this distribution"):
+            bundle.initramfs(RELEASE, self.out)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,12 @@
+[Unit]
+Description=Testlap: put the normal start back after lap @ID@
+RequiresMountsFor=@ESP@ /usr/local/lib/testlap /var/lib/testlap
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/testlap/@ID@/testlap-boot return @ID@
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

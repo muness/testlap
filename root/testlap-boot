@@ -1,0 +1,329 @@
+#!/usr/bin/python3 -I
+"""testlap-boot return|alarm|lap ID: what an installed lap does at start-up. Started by its units, as root.
+
+return  every start: put the normal boot marker back, delete the trial image, note whether the lap reached Linux
+alarm   on the lap's own start: restart the Mac when its time is up, whatever else happens
+lap     on the lap's own start: run the checks once, save the results, restart
+
+Aura has already spent the marker on the disk when a lap starts, so the next start is the normal system even if
+nothing here runs. testlap-root uses put_back() and the marker functions too, from its installed copy.
+"""
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import traceback
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from testlap.common import read_json, write_json  # noqa: E402
+
+STARTUP = 60        # seconds from the kernel's start that do not count towards the lap's limit
+SAVING = 20         # seconds before the alarm by which the checks have to be done
+SETTLE = 60         # longest wait for the system to finish starting
+FORCE_AFTER = 30    # seconds a restart may take before it is forced
+WATCHDOG = 60       # seconds without a sign of life from the alarm until the hardware resets the Mac
+WDIOC_SETTIMEOUT = 0xc0045706
+MARKER = "aura-try"
+
+
+class Lap:
+    def __init__(self, lap_id, root=Path("/")):
+        self.id, self.root = lap_id, Path(root)
+        self.lib = self.root / "usr/local/lib/testlap" / lap_id
+        self.state = self.root / "var/lib/testlap" / lap_id
+        self.pending = self.state / "pending.json"      # the marker or the EFI partition may need putting back
+        self.reached = self.state / "reached.json"      # written on the lap's own start
+        self.once = self.state / "once"                 # taken away when the checks start
+        self.result = self.state / "results/result.json"
+
+    def manifest(self):
+        return read_json(self.lib / "lap.json")
+
+    def text(self, path):
+        try:
+            return (self.root / path).read_bytes().decode("utf-8", "replace").rstrip("\0\n")
+        except OSError:
+            return ""
+
+    def boot_id(self):
+        return self.text("proc/sys/kernel/random/boot_id")
+
+    def release(self):
+        return self.text("proc/sys/kernel/osrelease")
+
+    def is_running(self):
+        return self.text("proc/device-tree/chosen/testlap,lap") == self.id
+
+    def call(self, *argv, timeout=10):
+        """Run a program; a missing, failing or stuck one only gives no output."""
+        try:
+            return subprocess.run([str(self.root / "usr/bin" / argv[0]), *argv[1:]], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, errors="replace", timeout=timeout).stdout
+        except (OSError, subprocess.SubprocessError) as problem:
+            print(f"{argv[0]}: {problem}")
+            return ""
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def alarm_time(limit):
+    """On the clock of time.monotonic(), which starts with the kernel and stands still while the Mac sleeps."""
+    return STARTUP + limit
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save(path, data):
+    write_json(path, data)
+    sync_dir(path.parent)
+
+
+def delete(*paths):
+    for path in paths:
+        if path.exists():
+            os.unlink(path)
+            sync_dir(path.parent)
+
+
+# --- The marker ---
+
+def armed(trial_path):
+    return b"armed\n" + trial_path.encode() + b"\n"
+
+
+def read_marker(esp):
+    """The marker's bytes, or None when there is none."""
+    try:
+        return (esp / MARKER).read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def write_marker(esp, old, new):
+    """Change the marker from old to new. After a power cut it holds one or the other, never a mixture."""
+    path, fresh = esp / MARKER, esp / (MARKER + ".new")
+    if new is None:
+        delete(path)
+    elif old is not None and len(old) == len(new):
+        # Within the file's one block: a single write to the disk, and no change to the FAT.
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            os.pwrite(fd, new, 0)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    else:
+        with open(fresh, "wb") as f:
+            f.write(new)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(fresh, path)
+        sync_dir(esp)
+    os.sync()
+    if read_marker(esp) != new:
+        raise OSError(f"{path} does not hold what was written to it")
+
+
+def put_back(lap, called_off=False):
+    """Undo arm: the exact earlier marker, no trial image. Can be stopped and repeated at any point."""
+    from testlap import machine
+    note = read_json(lap.pending)
+    esp = machine.mounted(lap.root, note["esp"])
+    if esp is None:
+        raise OSError("the EFI partition is not mounted")
+    before = None if note["marker"] is None else bytes.fromhex(note["marker"])
+    ours = armed(note["trial_path"])
+    ours = (ours, b"spent" + ours[5:])
+    current = read_marker(esp)
+    # The earlier marker still in place, and no sign of a start: arm was interrupted before its last step.
+    never = current == before and before not in ours and not lap.reached.exists() and not lap.result.exists()
+    if not called_off and not never:
+        # First of all, because the marker is the evidence for it.
+        open_result(lap)
+    if current in ours and current != before:
+        write_marker(esp, current, before)
+    elif current != before:
+        print("The boot marker was changed by something else and is left as it is.")
+    trial = esp / note["trial_path"]
+    delete(esp / (MARKER + ".new"), trial, trial.with_name(trial.name + ".new"))
+    os.sync()
+    if never:
+        delete(lap.pending)
+    else:
+        os.replace(lap.pending, lap.state / ("called-off.json" if called_off else "returned.json"))
+        sync_dir(lap.state)
+
+
+# --- Results ---
+
+def note_reached(lap):
+    if lap.is_running() and not lap.reached.exists():
+        save(lap.reached, {"boot_id": lap.boot_id(), "release": lap.release(), "started": now()})
+
+
+def open_result(lap):
+    """result.json as it stands if nothing more happens; the checks fill it in later."""
+    if lap.result.exists():
+        return read_json(lap.result)
+    data = lap.manifest()
+    seen = read_json(lap.reached) if lap.reached.exists() else None
+    result = {"schema": 1, "id": lap.id, "commit": data["source"]["commit"], "release": seen["release"] if seen else None,
+              "reached_linux": bool(seen), "identity": "unknown",
+              "started": seen["started"] if seen else None, "finished": None, "ended_by": "reset", "checks": []}
+    if seen:
+        result["identity"] = "ok" if seen["release"] == data["release"] else "wrong kernel"
+    save(lap.result, result)
+    return result
+
+
+def save_kernel_log(lap, boot_id):
+    path = lap.result.with_name("kernel.log")
+    text = lap.call("journalctl", "-k", "-b", boot_id.replace("-", ""), "--no-pager", "-o", "short-monotonic")
+    if not text and boot_id == lap.boot_id():
+        text = lap.call("dmesg")
+    if text:
+        path.write_text(text)
+
+
+def restart(lap, first=lambda: None):
+    """Restart, whatever first() does or the shutdown gets stuck on."""
+    if os.fork() == 0:
+        # This process outlives its unit. It uses nothing from the disk, which may be what is stuck.
+        try:
+            os.setsid()
+            time.sleep(FORCE_AFTER)
+            for key in "sub":    # write out, make read-only, restart now
+                (lap.root / "proc/sysrq-trigger").write_text(key)
+                time.sleep(min(2, FORCE_AFTER))
+        finally:
+            os._exit(0)
+    try:
+        first()
+    except Exception:
+        traceback.print_exc()
+    # Straight to systemd: `systemctl reboot` would ask logind, and wait for whatever inhibits a shutdown.
+    lap.call("systemctl", "start", "reboot.target", "--job-mode=replace-irreversibly", "--no-block")
+
+
+# --- The three commands ---
+
+def do_return(lap):
+    note_reached(lap)
+    if lap.pending.exists():
+        if read_json(lap.pending)["boot_id"] == lap.boot_id():
+            print("Armed, and not restarted since. Nothing to put back.")
+            return
+        put_back(lap)
+        print("The normal boot marker is back.")
+    if lap.reached.exists() and not lap.is_running():
+        # The lap ended by itself, so its own log was never saved. The journal may still have it.
+        if open_result(lap)["finished"] is None and not lap.result.with_name("kernel.log").exists():
+            save_kernel_log(lap, read_json(lap.reached)["boot_id"])
+
+
+def do_alarm(lap):
+    if not lap.is_running():
+        return
+    end = alarm_time(lap.manifest()["limit"])
+    # From here the hardware resets the Mac if this process ever stops. Until now the kernel kept Aura's watchdog
+    # quiet, for the time in watchdog.open_timeout. It is busy when the distribution has systemd do this.
+    dog = None
+    try:
+        dog = os.open(lap.root / "dev/watchdog", os.O_WRONLY)
+        fcntl.ioctl(dog, WDIOC_SETTIMEOUT, WATCHDOG.to_bytes(4, sys.byteorder))
+    except OSError as problem:
+        print(f"watchdog: {problem}")
+    try:
+        note_reached(lap)
+    except OSError as problem:
+        print(f"could not save: {problem}")
+    while (left := end - time.monotonic()) > 0:
+        if dog is not None:
+            os.write(dog, b"\0")
+        time.sleep(min(10, left))
+
+    def close_result():
+        result = open_result(lap)
+        if result["finished"] is None:
+            save(lap.result, {**result, "finished": now(), "ended_by": "limit"})
+            save_kernel_log(lap, lap.boot_id())
+    print("The lap's time is up.")
+    restart(lap, close_result)
+
+
+def do_lap(lap):
+    if not lap.is_running():
+        return
+    try:
+        os.rename(lap.once, lap.state / "started")
+    except FileNotFoundError:
+        print("This lap has run before. The checks do not start again.")
+        restart(lap)
+        return
+    sync_dir(lap.state)
+    try:
+        run_checks(lap)
+    except BaseException:
+        traceback.print_exc()
+    finally:
+        restart(lap)
+
+
+def run_checks(lap):
+    data = lap.manifest()
+    note_reached(lap)
+    result = open_result(lap)
+
+    def log(text):
+        line = f"{time.monotonic():9.1f} {text}"
+        print(line, flush=True)
+        with open(lap.result.with_name("testlap.log"), "a", encoding="utf-8") as f:
+            print(line, file=f)
+
+    ended_by = "checks"
+    try:
+        if result["identity"] == "ok":
+            lap.call("systemctl", "is-system-running", "--wait", timeout=SETTLE)
+            baseline = lap.state / "baseline.json"
+            deadline = min(time.monotonic() + data["limit"], alarm_time(data["limit"]) - SAVING)
+            from testlap import checks
+            result["checks"] = checks.run_all(data["checks"], data["machine"], data, lap.result.parent, lap.root,
+                                              read_json(baseline) if baseline.exists() else None, deadline, log)
+        else:
+            log(f"This is kernel {result['release']}, not {data['release']}. No check was run.")
+    except BaseException:
+        ended_by = "error"
+        log(traceback.format_exc())
+    save(lap.result, {**result, "finished": now(), "ended_by": ended_by})
+    save_kernel_log(lap, lap.boot_id())
+    log("Results saved.")
+    os.sync()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="testlap-boot")
+    parser.add_argument("--root", type=Path, default=Path("/"), help=argparse.SUPPRESS)
+    parser.add_argument("command", choices=("return", "alarm", "lap"))
+    parser.add_argument("id")
+    args = parser.parse_args(argv)
+    if (args.root != Path("/")) == (os.geteuid() == 0):
+        parser.error("this is started by systemd, as root")
+    os.umask(0o027)
+    {"return": do_return, "alarm": do_alarm, "lap": do_lap}[args.command](Lap(args.id, args.root))
+
+
+if __name__ == "__main__":
+    main()
