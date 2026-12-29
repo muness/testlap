@@ -181,6 +181,7 @@ class RunAll(FakeRoot):
         found = self.run_all(fake_check("hang", hang), fake_check("crash", lambda ctx: Path("/home/me/x/y").read_text()),
                              fake_check("dies", lambda ctx: os._exit(3)), fake_check("good", good))
         self.assertEqual([c["status"] for c in found], ["inconclusive"] * 3 + ["pass"])
+        self.assertTrue(all(c["facts"]["check_error"] for c in found[:3]))
         self.assertIn("did not finish in 1 s", found[0]["summary"])
         self.assertTrue((self.root / "put-back").exists())
         self.assertIn("FileNotFoundError", found[1]["summary"])

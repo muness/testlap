@@ -258,6 +258,7 @@ def install_files(paths, source, manifest, note, group):
     lap = take_bundle(source, copy, manifest)
     release = lap["release"]
     require(lap["id"] == paths.id and lap["schema"] == 1, "The manifest is for another lap.")
+    require(isinstance(lap.get("stay", False), bool), "The manifest's stay setting must be true or false.")
     paths.lib.mkdir(mode=0o755, parents=True)
     shutil.copytree(copy / "testlap", paths.lib / "testlap")
     shutil.copyfile(copy / "testlap-boot", paths.lib / "testlap-boot")
@@ -399,7 +400,7 @@ def cancel(paths):
     require(pending.exists(), f"{paths.id} is not armed, so there is nothing to cancel.")
     boot = boot_part(paths)
     lap = boot.Lap(paths.id, ROOT)
-    require(not lap.is_running(), f"{paths.id} is running. It restarts by itself.")
+    require(not lap.is_running(), f"{paths.id} is running. It cannot be cancelled now.")
     # After a restart it is no longer the user who calls it off: the lap had its chance, and that is recorded.
     same_start = json.loads(pending.read_bytes())["boot_id"] == boot_id()
     try:

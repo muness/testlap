@@ -44,7 +44,7 @@ def pick(name, ready=False):
     for path in laps():
         if not ready or (path / "bundle/lap.json").is_file():
             return path
-    raise Refuse("There is no lap yet. Start with: testlap pr NUMBER")
+    raise Refuse("There is no lap yet. Start with: testlap pr NUMBER or testlap rev REV")
 
 
 def install_skill():
@@ -72,40 +72,57 @@ def onboard(args):
     machine.save(profile)
     for link in install_skill():
         print("Agent skill:", link)
-    print("\nThis Mac is ready. Nothing was changed outside your home folder.\nNext: testlap pr NUMBER")
+    print("\nThis Mac is ready. Nothing was changed outside your home folder.\nNext: testlap pr NUMBER or testlap rev REV")
     return 0
 
 
-def pr(args):
+def prepare(args):
     profile = machine.load()
-    found = source.resolve(args.number, args.repo)
-    require(found["state"] == "OPEN" or args.any_state, f"Pull request {args.number} is {found['state'].lower()}.")
+    require(60 <= args.limit <= 3600, "The time limit has to be between 60 and 3600 seconds.")
+    require(args.jobs is None or args.jobs > 0, "--jobs must be positive.")
+    local = args.command == "rev"
+    if local:
+        found = source.resolve_local(args.source, args.revision)
+        prefix = "rev"
+        print(f"Local commit: {found['title']}\nOnly committed files are built.")
+    else:
+        found = source.resolve(args.number, args.repo)
+        require(found["state"] == "OPEN" or args.any_state, f"Pull request {args.number} is {found['state'].lower()}.")
+        prefix = f"pr{args.number}"
+        print(f"#{args.number} {found['title']}\nby {found['author']}")
     commit = found["commit"]
-    lap = lap_dir(f"pr{args.number}-{commit[:8]}")
+    lap = lap_dir(f"{prefix}-{commit[:8]}")
+    plan = lap / "plan.json"
     names = checks.select(found["files"])
-    print(f"#{args.number} {found['title']}\nby {found['author']}, commit {commit}")
-    print("Checks:", ", ".join(names))
-    if not (lap / "plan.json").is_file():
-        print("\nThis is someone else's code. During the lap it has full control of this Mac. If there is no finished\n"
-              "build to download, its build scripts also run here as you.")
-        require(args.approve == commit or confirm("Allow exactly this commit?"), "Not approved; nothing was done.")
-    require(not (lap / "bundle/lap.json").is_file(), f"{lap.name} is already prepared. Next: testlap run {lap.name}")
-    write_json(lap / "plan.json", {
-        "source": {"repo": args.repo, "pr": args.number, **{k: found[k] for k in ("commit", "title", "base", "files")}},
-        "checks": names})
+    print(f"Commit: {commit}\nChecks: {', '.join(names)}")
+    require(args.approve is None or args.approve == commit, "The commit is not the full SHA you approved.")
+    if plan.is_file():
+        previous = read_json(plan)["source"]
+        require(previous["commit"] == commit and previous["repo"] == found["repo"],
+                f"{lap.name} already names another source. Its files were not changed.")
+    elif not args.approve:
+        print("\nThe kernel has full control of this Mac during the lap. Building locally also runs its scripts as you.")
+        require(confirm("Allow exactly this commit?"), "Not approved; nothing was done.")
+    require(not (lap / "bundle/lap.json").is_file(), f"{lap.name} is already prepared. See: testlap status")
+    write_json(plan, {
+        "source": {k: found[k] for k in ("repo", "pr", "commit", "title", "base", "files")},
+        "checks": names, "stay": args.stay})
     if not (lap / "build/build.json").is_file():
-        build = None if args.build_here else source.find_build(args.repo, commit)
+        build = None if local or args.build_here else source.find_build(found["repo"], commit)
         if build:
             source.fetch(lap, build)
         else:
             print("Building the kernel on this Mac. This takes a while.")
-            source.build_local(lap, commit, source=args.source, jobs=args.jobs, repo=args.repo)
+            source.build_local(lap, commit, source=args.source, jobs=args.jobs, repo=found["repo"])
     release = read_json(lap / "build/build.json")["release"]
     require(not source.release_installed(release),
             f"A kernel called {release} is already installed. If it is from an earlier lap, remove that lap first.")
     source.pick_dtb(lap, profile["board"])
     bundle.make(lap, profile, args.limit)
-    print(f"\n{lap.name} is prepared. Nothing is installed yet.\nNext: testlap run {lap.name}")
+    print(f"\n{lap.name} is prepared. Nothing is installed yet.")
+    if args.stay:
+        print("Interactive lap: wait for 'ready for manual testing' in testlap status before using the desktop.")
+    print(f"Next: testlap run {lap.name}")
     return 0
 
 
@@ -116,13 +133,16 @@ def run(args):
     digest = sha256(manifest)
     src = data["source"]
     print(f"{lap.name}: {src['title']}\ncommit {src['commit']}\nkernel {data['release']}\nfiles  {digest}")
+    after = ("It restarts into your normal system by itself." if not data.get("stay") else
+             "Sign in and run testlap status. Wait for 'ready for manual testing' before doing any work:\n"
+             "    until then the Mac may still restart automatically. Restart normally when you finish testing.")
     print(f"""
 What will happen:
  1. You type your password and Testlap installs the test kernel next to your normal one.
  2. You restart. This Mac starts the test kernel, once.
- 3. It checks itself for at most {data['limit'] // 60 + 1} minutes. The screen may go dark. Don't touch it,
-    unless it asks for your disk password: type that as usual, or it gives up after about 3 minutes.
- 4. It restarts into your normal system by itself.
+ 3. It checks itself for up to {data['limit']} seconds after startup. If asked for your disk password,
+    type it as usual, or it gives up after about 3 minutes.
+ 4. {after}
 If the screen stays dark for more than 10 minutes, hold the power button until the Mac turns off, then turn it on.
 It starts your normal system.""")
     require(confirm("Save your work first."), "Nothing was installed.")
@@ -143,22 +163,43 @@ def show_report(args):
     result = read_json(out / "result.json")
     print(report.row(result, data) if args.row else report.text(result, data))
     if not args.row:
-        print(f"\nLogs: {lap / 'results'}\nHardware row to paste: testlap report {lap.name} --row"
-              f"\nRemove the test kernel: testlap remove {lap.name}")
+        print(f"\nLogs: {lap / 'results'}\nHardware row to review: testlap report {lap.name} --row")
+        if running_lap() == lap.name:
+            print("Restart into your normal system before removing this kernel.")
+        else:
+            print(f"Remove the test kernel: testlap remove {lap.name}")
     return 0
+
+
+def running_lap():
+    chosen = Path("/proc/device-tree/chosen/testlap,lap")
+    return chosen.read_bytes().rstrip(b"\0").decode("ascii") if chosen.is_file() else None
 
 
 def status(args):
     found = laps()
+    current = running_lap()
     if not found:
-        print("No laps yet. Start with: testlap pr NUMBER")
+        print("No laps yet. Start with: testlap pr NUMBER or testlap rev REV")
     for lap in found:
-        state = "prepared" if (lap / "bundle/lap.json").is_file() else "not finished preparing"
-        if (RESULTS / lap.name / "results/result.json").is_file():
-            state = "has a result"
-        elif (RESULTS / lap.name).is_dir():
-            state = "installed, no result yet"
-        print(f"{lap.name:20} {state:24} {read_json(lap / 'plan.json')['source']['title']}")
+        plan = read_json(lap / "plan.json")
+        state = RESULTS / lap.name
+        if current == lap.name:
+            ready = state / "staying.json"
+            if (plan.get("stay") and ready.is_file() and
+                    read_json(ready)["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()):
+                label = "ready for manual testing; restart when done"
+            else:
+                label = "running; may restart automatically"
+        elif (state / "results/result.json").is_file():
+            label = "has a result"
+        elif state.is_dir():
+            label = "installed, no result yet"
+        elif (lap / "bundle/lap.json").is_file():
+            label = "prepared (interactive)" if plan.get("stay") else "prepared"
+        else:
+            label = "not finished preparing"
+        print(f"{lap.name:20} {label:24} {plan['source']['title']}")
     return 0
 
 
@@ -184,15 +225,20 @@ def main(argv=None):
     p.add_argument("--trial-path", help="name of the trial boot image on the EFI partition")
     p.add_argument("--aura", help="Aura file to use instead of the installed one")
     p.add_argument("--uboot", help="U-Boot file to use instead of the installed one")
-    p = command("pr", pr, "Get a pull request's kernel ready")
-    p.add_argument("number", type=int)
-    p.add_argument("--repo", default=REPO)
-    p.add_argument("--approve", metavar="COMMIT", help="the full commit you approve, instead of being asked")
-    p.add_argument("--build-here", action="store_true", help="build it even if a finished build can be downloaded")
-    p.add_argument("--source", help="a kernel checkout to take history from; it is not changed")
-    p.add_argument("--jobs", type=int)
-    p.add_argument("--limit", type=int, default=300, metavar="SECONDS", help="longest time the checks may take")
-    p.add_argument("--any-state", action="store_true", help="also accept a merged or closed pull request")
+    pr = command("pr", prepare, "Get a pull request's kernel ready")
+    pr.add_argument("number", type=int)
+    pr.add_argument("--repo", default=REPO)
+    pr.add_argument("--build-here", action="store_true", help="build it even if a finished build can be downloaded")
+    pr.add_argument("--source", help="a kernel checkout to take history from; it is not changed")
+    pr.add_argument("--any-state", action="store_true", help="also accept a merged or closed pull request")
+    rev = command("rev", prepare, "Build a committed revision from a local Linux checkout")
+    rev.add_argument("revision", metavar="REV", help="commit, branch or tag; uncommitted changes are ignored")
+    rev.add_argument("--source", default=".", help="local kernel checkout (default: current directory)")
+    for p in (pr, rev):
+        p.add_argument("--approve", metavar="COMMIT", help="the full commit you approve, instead of being asked")
+        p.add_argument("--jobs", type=int)
+        p.add_argument("--limit", type=int, default=300, metavar="SECONDS", help="longest time the checks may take")
+        p.add_argument("--stay", action="store_true", help="stay on the test kernel after checks until you restart")
     for name, action, text in (
             ("run", run, "Install a prepared lap; it starts at your next restart"),
             ("cancel", root_action("cancel", "{0} is cancelled. The next start is your normal system.\n"

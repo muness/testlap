@@ -1,4 +1,4 @@
-"""From a pull request to a built kernel: find the exact commit, then download CI's build of it or build it here."""
+"""Pin a pull request or local revision to a commit, then download CI's build of it or build it here."""
 import contextlib
 import fcntl
 import gzip
@@ -387,6 +387,59 @@ def pick_dtb(lap_dir, board, os_firmware=None):
     return build / "board.dtb"
 
 
+# Local revisions
+
+def _local_env():
+    # Don't let a partial clone fetch missing objects or replacement refs change what an approved SHA means.
+    env = dict(os.environ, GIT_ALLOW_PROTOCOL="file", GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
+    # Inherited Git overrides would redirect even `git -C cache clean` to the caller's worktree.
+    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"):
+        env.pop(key, None)
+    return env
+
+
+def resolve_local(checkout, revision):
+    """Resolve the name once. Only committed changes relative to the first parent select checks."""
+    checkout = Path(checkout).expanduser() if checkout else None
+    require(checkout and (checkout / ".git").exists(), "Choose a local Git checkout.")
+    require(revision and not revision.startswith("-") and "\0" not in revision, "Choose a Git revision, not an option.")
+    env = _local_env()
+
+    def git(*args):
+        try:
+            done = subprocess.run(["git", "-C", checkout, *args], capture_output=True, env=env)
+        except FileNotFoundError:
+            raise Refuse("Install git to prepare a local commit.") from None
+        if done.returncode:
+            raise Refuse(done.stderr.decode(errors="replace").strip() or "Git could not read the local checkout.")
+        # rev-parse can succeed with a warning when a branch and a tag have the same name.
+        if args[0] == "rev-parse" and done.stderr:
+            raise Refuse(f"Git could not unambiguously resolve {revision!r}. Use the full commit instead.")
+        return done.stdout
+
+    commit = git("rev-parse", "--verify", "--end-of-options", revision + "^{commit}").decode().strip()
+    require(COMMIT.fullmatch(commit), f"Not a full commit: {commit}")
+    # Git's history walkers hide parents at a shallow boundary. The object itself never does.
+    headers = git("cat-file", "commit", commit).partition(b"\n\n")[0]
+    parent = re.search(rb"^parent (.+)$", headers, re.M)
+    base = parent[1].decode() if parent else None
+    if base:
+        require(COMMIT.fullmatch(base), f"Invalid parent for {commit}.")
+        try:
+            paths = git("diff-tree", "-r", "-z", "--name-only", "--no-renames", base, commit, "--")
+        except Refuse as err:
+            raise Refuse(f"Cannot compare {commit} with its first parent {base}. "
+                         f"Make sure both are available locally (check for a shallow checkout).\n{err}") from None
+    else:
+        paths = git("ls-tree", "-r", "-z", "--name-only", commit)
+    title = git("show", "-s", "--no-show-signature", "--format=%s", "--encoding=UTF-8", commit, "--")
+    try:
+        return {"repo": None, "pr": None, "commit": commit, "base": base, "title": title.decode().rstrip("\n"),
+                "files": paths.decode().split("\0")[:-1]}
+    except UnicodeDecodeError:
+        raise Refuse("The commit subject or a changed file name is not UTF-8.") from None
+
+
 # Building here
 
 def cache_dir():
@@ -395,27 +448,37 @@ def cache_dir():
 
 def get_source(tree, commit, source, repo, progress):
     """Put exactly this commit in Testlap's own checkout. The user's checkout is only read."""
-    if not (tree / ".git").is_dir():
-        tree.mkdir(parents=True, exist_ok=True)
-        run("git", "init", "-q", tree)
+    env = _local_env() if repo is None else None
 
     def has(where):
-        return subprocess.run(["git", "-C", where, "cat-file", "-e", commit + "^{commit}"],
-                              capture_output=True).returncode == 0
+        obj = subprocess.run(["git", "-C", where, "cat-file", "-t", commit], capture_output=True, env=env)
+        return obj.returncode == 0 and obj.stdout == b"commit\n"
 
+    checkout = Path(source).expanduser().resolve() if source else None
+    if checkout:
+        require(not checkout.is_relative_to(tree.resolve()),
+                "Choose a source checkout outside Testlap's disposable build tree.")
+    if repo is None:
+        require(COMMIT.fullmatch(commit), f"Not a full commit: {commit}")
+        require(checkout and (checkout / ".git").exists() and has(checkout),
+                f"The approved commit {commit} is not available in the local checkout.")
+
+    if not (tree / ".git").is_dir():
+        tree.mkdir(parents=True, exist_ok=True)
+        run("git", "init", "-q", tree, env=env)
     if not has(tree):
-        if source and has(Path(source).expanduser()):
+        if repo is None or (checkout and has(checkout)):
             progress(f"Copying the source from {source}")
             # A commit that is not the tip of a branch is only handed out when asked this way.
             where = ["--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack",
-                     Path(source).expanduser().resolve()]
+                     checkout]
         else:
             progress(f"Downloading the source from github.com/{repo} (about 300 MB)")
             where = [f"https://github.com/{repo}"]
-        run("git", "-C", tree, "fetch", "-q", "--no-tags", "--depth=1", *where, commit)
-    run("git", "-C", tree, "checkout", "-q", "--force", "--detach", commit)
-    run("git", "-C", tree, "clean", "-qffdx")
-    require(run("git", "-C", tree, "rev-parse", "HEAD").strip() == commit, f"Could not check out {commit}.")
+        run("git", "-C", tree, "fetch", "-q", "--no-tags", "--depth=1", *where, commit, env=env)
+    run("git", "-C", tree, "checkout", "-q", "--force", "--detach", commit, env=env)
+    run("git", "-C", tree, "clean", "-qffdx", env=env)
+    require(run("git", "-C", tree, "rev-parse", "HEAD", env=env).strip() == commit, f"Could not check out {commit}.")
 
 
 def options(text):
@@ -476,7 +539,7 @@ def configure(lap_id, commit, source=None, jobs=None, progress=print, repo=REPO,
 
 
 def build_local(lap_dir, commit, source=None, jobs=None, progress=print, repo=REPO):
-    """Build the kernel here, in Testlap's cache. `source` is a kernel checkout to copy the commit from."""
+    """Build in Testlap's cache. With repo=None, the approved commit must be available in `source` locally."""
     lap_dir, cache = Path(lap_dir), cache_dir()
     require(COMMIT.fullmatch(commit), f"Not a full commit: {commit}")
     missing = [tool for tool in TOOLS if not shutil.which(tool)]

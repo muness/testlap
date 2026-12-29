@@ -88,7 +88,7 @@ def run_all(names, machine, lap, out, root, baseline, deadline, log):
     for i, name in enumerate(order):
         module, start = found.get(name), time.monotonic()
         if module is None:
-            result = Result("inconclusive", "This copy of Testlap does not have this check.")
+            result = Result("inconclusive", "This copy of Testlap does not have this check.", {"check_error": True})
         else:
             later = sum(found[n].SECONDS + GRACE for n in order[i + 1:] if n in general)
             left = deadline - start - later
@@ -111,14 +111,17 @@ def _run_one(module, ctx):
         return asdict(Result("skip", reason) if reason else module.run(ctx))
 
     answer, overran = _in_child(job, module.SECONDS, ctx.log)
+    # A broken check cannot hand off to a desktop. A check that ran to
+    # completion can, even if its hardware observations were inconclusive.
     if overran:
-        return Result("inconclusive", f"The check was stopped because it did not finish in {module.SECONDS} s.")
+        return Result("inconclusive", f"The check was stopped because it did not finish in {module.SECONDS} s.",
+                      {"check_error": True})
     if answer is None:
-        return Result("inconclusive", "The check stopped without giving a result.")
+        return Result("inconclusive", "The check stopped without giving a result.", {"check_error": True})
     if "error" in answer:
         # The details can hold paths or names, and summaries are published: they stay in the facts.
         return Result("inconclusive", f"The check itself broke ({answer['error']}), so it says nothing about the kernel.",
-                      {"error": answer["detail"]})
+                      {"check_error": True, "error": answer["detail"]})
     return Result(**answer["value"])
 
 

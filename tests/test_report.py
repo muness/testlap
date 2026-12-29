@@ -99,6 +99,16 @@ class Report(unittest.TestCase):
         self.assertIn("**passed, general check only**", row.splitlines()[0])
         self.assertIn("- What the change itself does.", row)
 
+    def test_interactive_revision_does_not_claim_manual_verification(self):
+        data = lap("health")
+        data["source"].update(pr=None, repo=None, origin="local", run_url=None)
+        data["stay"] = True
+        row = report.row(result(HEALTH), data)
+        self.assertIn("general check only", row)
+        self.assertIn("Manual observations", row)
+        self.assertNotIn("with nobody at the Mac", row)
+        self.assertIn("commit at " + COMMIT[:12], report.text(result(HEALTH), data))
+
     def test_private_things_stay_out_of_the_row(self):
         private = ["wren", "robin", "3c:22:fb:01:02:03", "fe80::1c2d:3e4f", "192.168.1.20", "C02XK0ABJGH5", "/home/robin",
                    "0a1b2c3d-1111-2222-3333-444455556666"]

@@ -69,6 +69,8 @@ def not_tested(result, lap):
             missing += [f"{check['title']}: {thing}." for thing in check.get("facts", {}).get("not_covered", [])]
     if not own_checks(lap):
         missing.append("What the change itself does.")
+    if lap.get("stay"):
+        missing.append("Manual observations after the automatic checks. Record those separately.")
     return missing + ["A second boot, daily use, or power use."]
 
 
@@ -107,7 +109,8 @@ def row(result, lap):
               f"Aura {machine.get('loader', {}).get('stage2_version') or 'unknown'}."]
     if options := switches(machine["normal"]["cmdline"]):
         lines.append(f"- Kernel settings: `{' '.join(options)}`.")
-    lines += ["- One boot with Testlap, with nobody at the Mac.", "", "</details>"]
+    mode = "interactive lap requested; automatic checks only" if lap.get("stay") else "with nobody at the Mac"
+    lines += [f"- One boot with Testlap, {mode}.", "", "</details>"]
     return "\n".join(lines)
 
 

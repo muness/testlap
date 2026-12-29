@@ -1,6 +1,6 @@
 # KillMode=process: the process that forces a stuck restart has to outlive this unit.
 [Unit]
-Description=Testlap: run the checks of lap @ID@ and restart
+Description=Testlap: run the checks of lap @ID@
 ConditionPathExists=/proc/device-tree/chosen/testlap,lap
 RequiresMountsFor=/usr/local/lib/testlap /var/lib/testlap
 After=testlap-@ID@-return.service

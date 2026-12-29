@@ -351,6 +351,22 @@ class Refusals(RootTest):
         self.bad_bundle("cmdline")
         self.bad_bundle("changed after you approved", "0" * 64)
 
+    def test_stay_is_a_boolean_and_optional(self):
+        path = self.lap_dir / "bundle/lap.json"
+        data = json.loads(path.read_text())
+        for invalid in (1, "false", None):
+            path.write_text(json.dumps({**data, "stay": invalid}))
+            self.bad_bundle("stay", bundle.sha256(path))
+        data.pop("stay", None)
+        path.write_text(json.dumps(data))
+        self.digest = bundle.sha256(path)
+        self.install()
+        self.done("arm", LAP)
+        self.start()
+        self.boot("return")
+        self.run_lap()
+        self.assertIn("start reboot.target", (self.root / "calls").read_text())
+
     def test_paths_that_leave_the_bundle(self):
         manifest = self.lap_dir / "bundle/lap.json"
         data = json.loads(manifest.read_text())
@@ -578,6 +594,174 @@ class Running(RootTest):
             self.boot("alarm")
         os.wait()
         self.assertEqual(self.result()["ended_by"], "checks")
+
+
+class Interactive(RootTest):
+    def setUp(self):
+        super().setUp()
+        self.findings = [{"name": name, "status": status} for name, status in
+                         (("health", "inconclusive"), ("audio", "fail"), ("display", "skip"), ("power", "pass"))]
+        path = self.lap_dir / "bundle/lap.json"
+        data = json.loads(path.read_text())
+        data.update(stay=True, checks=[c["name"] for c in self.findings])
+        path.write_text(json.dumps(data))
+        self.digest = bundle.sha256(path)
+        self.install()
+        self.done("arm", LAP)
+        self.assertTrue(self.start())
+        self.lap = BOOT.Lap(LAP, self.root)
+        self.mac.put("dev/watchdog", "")
+        self.end = BOOT.alarm_time(data["limit"])
+        self.seconds = self.end - 40
+        clock = self.enterContext(mock.patch.object(BOOT, "time"))
+        clock.monotonic.side_effect = lambda: self.seconds
+        clock.sleep.side_effect = self.advance
+        self.run_checks = self.enterContext(mock.patch.object(checks, "run_all", return_value=self.findings))
+        self.ioctl = self.enterContext(mock.patch.object(BOOT.fcntl, "ioctl"))
+        self.restarts = []
+        self.enterContext(mock.patch.object(BOOT, "restart", side_effect=self.restart))
+        self.alarm = True
+
+    def advance(self, seconds):
+        self.seconds += seconds
+        # Give the alarm its turn while the lap is waiting for acknowledgement, without real sleeps.
+        if self.alarm and self.lap.request.exists():
+            self.alarm = False
+            self.boot("alarm")
+
+    def restart(self, lap, first=lambda: None):
+        self.restarts.append(self.seconds)
+        first()
+
+    def assert_recovering(self):
+        self.assertTrue(self.restarts)
+        self.assertFalse(self.lap.staying.exists())
+        self.assertFalse(self.lap.request.exists())
+
+    def test_completed_findings_allow_manual_testing_until_next_restart(self):
+        self.boot("return")
+        self.assert_put_back(None)
+        self.boot("lap")
+        self.assertEqual(self.result()["checks"], self.findings)
+        self.assertEqual(json.loads(self.lap.staying.read_text()), {"boot_id": "start-1"})
+        self.assertEqual(self.lap.staying.stat().st_gid, self.lap.state.stat().st_gid)
+        self.assertEqual(self.lap.staying.stat().st_mode & 0o777, 0o640)
+        self.ioctl.assert_called_with(mock.ANY, 0x80045704, (1).to_bytes(4, sys.byteorder))
+        self.seconds = self.end + 100
+        self.boot("alarm")
+        self.boot("lap")
+        self.assertFalse(self.restarts)
+        self.run_checks.assert_called_once()
+        self.assertFalse(self.start())
+        self.script("journalctl", '#!/bin/sh\necho "manual testing on $3"\n')
+        self.boot("return")
+        log = self.lap.result.with_name("kernel.log")
+        self.assertEqual(log.read_text(), "manual testing on start1\n")
+        self.script("journalctl", '#!/bin/sh\necho "later boot"\n')
+        self.assertFalse(self.start())
+        self.boot("return")
+        self.assertEqual(log.read_text(), "manual testing on start1\n")
+
+    def test_no_persistent_journal_keeps_the_first_log(self):
+        self.boot("return")
+        self.boot("lap")
+        self.assertFalse(self.start())
+        self.script("journalctl", "#!/bin/sh\nexit 1\n")
+        self.boot("return")
+        self.assertIn("hello from start1", self.lap.result.with_name("kernel.log").read_text())
+        self.assertFalse(self.lap.staying.exists())
+
+    def test_a_different_marker_is_not_a_successful_return(self):
+        self.set_marker(b"changed\n")
+        self.boot("return")
+        self.boot("lap")
+        self.assertEqual(self.marker(), b"changed\n")
+        self.assert_recovering()
+
+    def test_marker_changed_while_checks_ran_restarts(self):
+        self.boot("return")
+        self.set_marker(b"changed\n")
+        self.boot("lap")
+        self.assert_recovering()
+
+    def test_missing_return_restarts(self):
+        self.boot("lap")
+        self.assert_recovering()
+
+    def test_wrong_kernel_restarts(self):
+        self.mac.put("proc/sys/kernel/osrelease", NORMAL)
+        self.boot("return")
+        self.boot("lap")
+        self.run_checks.assert_not_called()
+        self.assert_recovering()
+
+    def test_a_broken_check_is_not_an_ordinary_inconclusive_result(self):
+        self.boot("return")
+        self.findings[0]["facts"] = {"check_error": True}
+        self.boot("lap")
+        self.assert_recovering()
+
+    def test_incomplete_results_restart(self):
+        self.boot("return")
+        self.findings.pop()
+        self.boot("lap")
+        self.assert_recovering()
+
+    def test_failure_after_result_saved_still_restarts(self):
+        self.boot("return")
+        with mock.patch.object(BOOT, "save_kernel_log", side_effect=OSError("disk")):
+            self.boot("lap")
+        self.assertEqual(self.result()["ended_by"], "checks")
+        self.assert_recovering()
+
+    def test_missing_alarm_cannot_leave_the_lap_running(self):
+        self.boot("return")
+        self.alarm = False
+        self.boot("lap")
+        self.assert_recovering()
+        self.assertEqual(self.restarts, [self.end])
+
+    def test_nowayout_keeps_the_alarm_and_watchdog_until_restart(self):
+        self.boot("return")
+        self.ioctl.side_effect = [None, OSError("nowayout")]
+        self.boot("lap")
+        self.assert_recovering()
+        self.assertEqual(self.restarts[0], self.end)
+        self.assertGreater((self.root / "dev/watchdog").stat().st_size, 1)
+
+    def test_a_late_watchdog_stop_cannot_publish_confirmation(self):
+        def late(fd, command, argument):
+            if command == BOOT.WDIOC_SETOPTIONS:
+                self.seconds = self.end
+
+        self.boot("return")
+        self.ioctl.side_effect = late
+        self.boot("lap")
+        self.assert_recovering()
+
+    def test_an_unavailable_watchdog_cannot_be_confirmed_stopped(self):
+        self.boot("return")
+        (self.root / "dev/watchdog").unlink()
+        self.boot("lap")
+        self.assert_recovering()
+
+    def test_an_old_handoff_cannot_cancel_this_boot_alarm(self):
+        self.boot("return")
+        self.boot("lap")
+        self.assertFalse(self.restarts)
+        shutil.copyfile(self.lap.staying, self.lap.request)
+        self.mac.put("proc/sys/kernel/random/boot_id", "another-start")
+        self.boot("alarm")
+        self.assertEqual(self.restarts, [self.end])
+
+    def test_even_a_current_boot_ticket_cannot_replace_completed_checks(self):
+        self.boot("return")
+        self.lap.request.write_text(json.dumps({"boot_id": self.lap.boot_id()}))
+        self.alarm = False
+        self.boot("alarm")
+        self.assertEqual(self.restarts, [self.end])
+        self.assertEqual(self.result()["ended_by"], "limit")
+        self.assertFalse(self.lap.staying.exists())
 
 
 if __name__ == "__main__":

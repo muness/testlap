@@ -99,6 +99,97 @@ class Temp(unittest.TestCase):
         self.lap = Path(folder.name) / "pr1-aaaaaaaa"
 
 
+class LocalRevision(Temp):
+    def setUp(self):
+        super().setUp()
+        self.checkout = self.lap.parent / "kernel"
+        self.checkout.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Testlap")
+        self.git("config", "user.email", "testlap@example.org")
+        self.git("config", "commit.gpgSign", "false")
+        self.root = self.commit("base.c", "Initial commit")
+
+    def git(self, *args, where=None):
+        return subprocess.run(["git", "-C", where or self.checkout, *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, name, title):
+        (self.checkout / name).write_text(title)
+        self.git("add", "--", name)
+        self.git("commit", "-qm", title)
+        return self.git("rev-parse", "HEAD")
+
+    def test_root_from_linked_worktree(self):
+        self.commit("later.c", "Later")
+        linked = self.lap.parent / "linked"
+        self.git("worktree", "add", "-q", "--detach", linked, self.root)
+        with mock.patch.dict(os.environ, GIT_DIR=str(self.checkout / ".git")):
+            found = source.resolve_local(linked, "HEAD")
+        self.assertEqual(found,
+                         {"commit": self.root, "base": None, "title": "Initial commit", "files": ["base.c"],
+                          "pr": None, "repo": None})
+
+    def test_merge_compares_to_first_parent_only(self):
+        self.git("switch", "-qc", "fix")
+        self.commit("display\nfix.c", "Fix display")
+        self.git("switch", "-q", "main")
+        first = self.commit("unrelated.c", "Other work")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge display fix", "fix")
+        found = source.resolve_local(self.checkout, "main")
+        self.assertEqual(found["base"], first)
+        self.assertEqual(found["files"], ["display\nfix.c"])
+        self.assertEqual(found["title"], "Merge display fix")
+
+    def test_only_approved_commit_is_copied(self):
+        approved = self.commit("fix.c", "Approved")
+        self.git("rm", "-q", "base.c")
+        (self.checkout / "fix.c").write_text("Unstaged")
+        (self.checkout / "extra.c").write_text("Untracked")
+        found = source.resolve_local(self.checkout, "HEAD")
+        self.assertEqual(found["files"], ["fix.c"])
+        self.commit("later.c", "Moved HEAD after approval")
+        tree = self.lap.parent / "cache"
+        source.get_source(tree, found["commit"], self.checkout, None, lambda _: None)
+        self.assertEqual(self.git("rev-parse", "HEAD", where=tree), approved)
+        self.assertEqual((tree / "fix.c").read_text(), "Approved")
+        self.assertEqual({p.name for p in tree.glob("*.c")}, {"base.c", "fix.c"})
+        self.assertEqual((self.checkout / "fix.c").read_text(), "Unstaged")
+
+    def test_never_clean_the_checkout_given_as_source(self):
+        extra = self.checkout / "unsaved.c"
+        extra.write_text("work")
+        with self.assertRaisesRegex(Refuse, "outside Testlap"):
+            source.get_source(self.checkout, self.root, self.checkout, None, lambda _: None)
+        self.assertEqual(extra.read_text(), "work")
+
+    def test_refuses_shallow_boundary_not_a_root(self):
+        self.commit("fix.c", "Fix")
+        shallow = self.lap.parent / "shallow"
+        self.git("init", "-q", shallow)
+        self.git("fetch", "-q", "--depth=1", self.checkout, "main", where=shallow)
+        with self.assertRaisesRegex(Refuse, "first parent"):
+            source.resolve_local(shallow, "FETCH_HEAD")
+
+    def test_bad_revisions_and_ambiguous_names(self):
+        self.git("tag", "main")
+        for rev in ("", "--help", "--all", "missing", "HEAD:base.c", "main"):
+            with self.subTest(rev=rev), self.assertRaises(Refuse):
+                source.resolve_local(self.checkout, rev)
+
+    def test_missing_source_never_falls_back_to_github_or_cache(self):
+        tree = self.lap.parent / "cache"
+        messages = []
+        with mock.patch.dict(os.environ, GIT_ALLOW_PROTOCOL="file"):
+            for checkout in (None, self.lap, self.checkout):
+                with self.subTest(checkout=checkout), self.assertRaisesRegex(Refuse, "not available"):
+                    source.get_source(tree, OTHER, checkout, None, messages.append)
+            self.assertFalse(messages)
+            source.get_source(tree, self.root, self.checkout, None, messages.append)
+            with self.assertRaisesRegex(Refuse, "not available"):
+                source.get_source(tree, self.root, self.lap, None, messages.append)
+
+
 class FindBuild(unittest.TestCase):
     def find(self, artifacts, run=None, **kwargs):
         def api(path):

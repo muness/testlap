@@ -1,4 +1,6 @@
+from contextlib import redirect_stdout
 import gzip
+import io
 import json
 from pathlib import Path
 import struct
@@ -6,7 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from testlap import bundle
+from testlap import bundle, cli
 from testlap.common import Refuse, sha256
 
 # The built-in environment of the packaged U-Boot, byte for byte.
@@ -131,6 +133,46 @@ class MakeTest(unittest.TestCase):
         self.assertEqual((data["id"], data["limit"], data["release"], data["checks"]), (LAP, 300, RELEASE, ["health"]))
         self.assertEqual((data["source"]["commit"], data["source"]["origin"]), (COMMIT, "ci"))
         self.assertEqual((made / "cmdline").read_text(), "root=UUID=1 quiet panic=10 watchdog.open_timeout=180\n")
+
+    def test_local_approval_and_stay_survive_into_the_boot_manifest(self):
+        local = self.lap.with_name("rev-" + COMMIT[:8])
+        self.lap.rename(local)
+        plan = local / "plan.json"
+        plan.unlink()
+        found = dict(repo=None, pr=None, commit=COMMIT, title="Local test", base=None, files=["drivers/gpu/foo.c"])
+        self.put(local / "build/build.json", json.dumps({**self.built, "origin": "local", "run_url": None}).encode())
+        argv = ["rev", "HEAD", "--stay", "--source", str(local.parent), "--approve"]
+        with (mock.patch.object(cli.machine, "load", return_value=self.machine),
+              mock.patch.object(cli.source, "resolve_local", return_value=found),
+              mock.patch.object(cli.source, "pick_dtb", return_value=local / "build/board.dtb"),
+              mock.patch.object(cli, "lap_dir", side_effect=lambda name: local.parent / name),
+              mock.patch.object(cli.os, "geteuid", return_value=1000),
+              redirect_stdout(io.StringIO())):
+            with mock.patch("sys.stderr", new=io.StringIO()):
+                self.assertEqual(cli.main(argv + [COMMIT[:8]]), 1)
+            self.assertFalse(plan.exists())
+            self.assertEqual(cli.main(argv + [COMMIT]), 0)
+            manifest = json.loads((local / "bundle/lap.json").read_text())
+            self.assertIs(manifest["stay"], True)
+            self.assertEqual(manifest["source"]["commit"], COMMIT)
+            self.assertEqual(manifest["checks"], ["health"])
+            self.assertIn(b"chosen.testlap,lap=rev-0123abcd\n", (local / "bundle/stage2.bin").read_bytes())
+
+    def test_result_alone_or_old_ack_does_not_say_desktop_is_ready(self):
+        plan = self.lap / "plan.json"
+        plan.write_text(json.dumps({**json.loads(plan.read_text()), "stay": True}))
+        self.make()
+        state = self.lap.parent / "state"
+        ack = state / LAP / "staying.json"
+        self.put(state / LAP / "results/result.json", b"{}")
+        with (mock.patch.object(cli, "RESULTS", state), mock.patch.object(cli, "laps", return_value=[self.lap]),
+              mock.patch.object(cli, "running_lap", return_value=LAP)):
+            for boot, ready in [(None, False), ("old", False), (Path("/proc/sys/kernel/random/boot_id").read_text().strip(), True)]:
+                if boot:
+                    self.put(ack, json.dumps({"boot_id": boot}).encode())
+                with redirect_stdout(io.StringIO()) as output:
+                    cli.status(None)
+                self.assertEqual("ready for manual testing" in output.getvalue(), ready)
 
     def test_making_it_again_replaces_it(self):
         first = self.make()

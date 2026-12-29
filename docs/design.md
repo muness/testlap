@@ -9,8 +9,8 @@ normal system and reports. One boot of one build is a *lap*.
 2. Nothing is assumed about the Mac. Board, SoC, partitions, file systems, firmware and devices are detected and
    recorded by `onboard`. No model name, partition ID, user name or device address appears in the code.
    Whatever is unusual about one Mac is a value in that Mac's profile.
-3. A pull request is someone else's code running with full control of the Mac. Testlap boots only the exact commit the
-   user approved, and records it.
+3. Testlap builds only the exact commit the user approved, and records it. A local revision resolves to a commit
+   before approval; uncommitted edits are not included. Local builds of `rev` never fall back to GitHub.
 4. A lap is armed at most once. Every interruption ends on the normal system.
 5. The root part uses only files it has copied to root-owned places and checked against the approved manifest digest.
    Nothing that runs at boot is read from a home folder.
@@ -83,14 +83,17 @@ recognises certain trial names.
 4. On the lap's boot, `testlap-return.service` puts back the exact marker that was there before arming (or removes it if
    there was none) and deletes the trial image, before any check runs. On any other boot it does the same if a lap is
    left over, and records that the lap did not reach Linux.
-5. `testlap-alarm.service` restarts the Mac 60 s after the lap's limit, counted from the kernel's start, whatever the
-   checks do, and forces it 30 s later. It also keeps the hardware watchdog quiet, so its own death resets the Mac.
+5. `testlap-alarm.service` feeds the hardware watchdog. Unless an interactive handoff succeeds, it requests a restart
+   60 s after the lap's limit, counted from the kernel's start, and forces it 30 s later.
 6. `testlap-lap.service` checks identity (lap ID in the device tree, kernel release), runs the checks, saves results and
-   logs, and restarts.
+   logs, and normally restarts. With `--stay`, a confirmed return path and completed checks allow a handoff to the
+   desktop. A failed hardware check is still a finding; a crashed or timed-out check is not a completed check.
+   Only the alarm can confirm that it disarmed the watchdog. `testlap status` requires its `staying.json` for the
+   **current boot** before saying the desktop is ready. The next restart boots the normal system.
 
 ## lap.json
 
-    {"schema": 1, "id": "…", "limit": 300,
+    {"schema": 1, "id": "…", "limit": 300, "stay": false,
      "source": {"repo": "…", "pr": 7648, "commit": "<40>", "title": "…", "base": "<40>", "files": ["…"],
                 "origin": "ci" | "local", "run_url": "…"},
      "machine": { …machine.json… },
@@ -98,6 +101,8 @@ recognises certain trial names.
      "files": {"<path in bundle>": "<sha256>", …}}
 
 The manifest digest is the SHA-256 of `lap.json`; `run` shows it and passes it to `testlap-root`.
+For `rev`, `repo` and `pr` are null, `base` is the first parent (null for a root commit), and `files` lists
+changes against that parent. Older manifests without `stay` request an automatic restart.
 
 ## Checks
 
