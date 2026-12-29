@@ -12,6 +12,10 @@ A lap boots one kernel once, checks it and returns to the normal system.
    their approval for that exact commit. It is someone else's code with full control of their Mac.
    For a local kernel use `testlap rev REV --source CHECKOUT --approve FULL_COMMIT` with the exact agreed revision.
    Only committed changes are built. Add `--stay` to either preparation command for a hands-on trial.
+   `pr` prefers exact CI builds unless given `--build-here` or `--fast`. On either command, `--fast` opts into
+   a local Aurora distribution build with narrower coverage than CI. Use the printed `prNUMBER-dist-HASH` or
+   `rev-dist-HASH` name. Keep the same profile and cache across comparisons. `--compiler-cache ccache` or
+   `--compiler-cache sccache` uses a trusted installed wrapper only for local builds; `--jobs N` sets parallelism.
 3. The user runs `testlap run LAP` in their own terminal, because it asks for their password, and restarts when ready.
    Never restart the Mac or run the root part yourself. For `--stay`, wait for `testlap status` to say
    `ready for manual testing`; until then the Mac can restart automatically. The user restarts when finished.

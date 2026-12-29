@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 
-LAP_ID = re.compile(r"(pr[0-9]{1,7}|rev)-[0-9a-f]{8}")
+LAP_ID = re.compile(r"(pr[0-9]{1,7}|rev)(?:-dist)?-[0-9a-f]{8}")
 
 
 class Refuse(Exception):

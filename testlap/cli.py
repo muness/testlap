@@ -91,6 +91,9 @@ def prepare(args):
         prefix = f"pr{args.number}"
         print(f"#{args.number} {found['title']}\nby {found['author']}")
     commit = found["commit"]
+    if args.fast:
+        prefix += "-dist"
+        print("Fast build: Aurora's distribution config covers fewer drivers than the broad CI build.")
     lap = lap_dir(f"{prefix}-{commit[:8]}")
     plan = lap / "plan.json"
     names = checks.select(found["files"])
@@ -104,17 +107,26 @@ def prepare(args):
         print("\nThe kernel has full control of this Mac during the lap. Building locally also runs its scripts as you.")
         require(confirm("Allow exactly this commit?"), "Not approved; nothing was done.")
     require(not (lap / "bundle/lap.json").is_file(), f"{lap.name} is already prepared. See: testlap status")
+    record = lap / "build/build.json"
+    cached = read_json(record) if record.is_file() else None
+    if cached is not None:
+        require(cached["commit"] == commit == cached.get("built_commit", commit),
+                f"The cached build for {lap.name} is not of the commit you chose.")
+        require(cached.get("fast", False) is args.fast,
+                f"The cached build for {lap.name} uses a different build profile.")
     write_json(plan, {
         "source": {k: found[k] for k in ("repo", "pr", "commit", "title", "base", "files")},
         "checks": names, "stay": args.stay})
-    if not (lap / "build/build.json").is_file():
-        build = None if local or args.build_here else source.find_build(found["repo"], commit)
+    if cached is None:
+        build = None if local or args.fast or args.build_here else source.find_build(found["repo"], commit)
         if build:
             source.fetch(lap, build)
         else:
             print("Building the kernel on this Mac. This takes a while.")
-            source.build_local(lap, commit, source=args.source, jobs=args.jobs, repo=found["repo"])
-    release = read_json(lap / "build/build.json")["release"]
+            source.build_local(lap, commit, source=args.source, jobs=args.jobs, repo=found["repo"],
+                               fast=args.fast, compiler_cache=args.compiler_cache)
+        cached = read_json(record)
+    release = cached["release"]
     require(not source.release_installed(release),
             f"A kernel called {release} is already installed. If it is from an earlier lap, remove that lap first.")
     source.pick_dtb(lap, profile["board"])
@@ -237,6 +249,11 @@ def main(argv=None):
     for p in (pr, rev):
         p.add_argument("--approve", metavar="COMMIT", help="the full commit you approve, instead of being asked")
         p.add_argument("--jobs", type=int)
+        p.add_argument("--fast", action="store_true",
+                       help="build locally with Aurora's distribution config instead of the broader CI config")
+        p.add_argument("--compiler-cache", choices=("ccache", "sccache"),
+                       help="use an installed cache for local C compilation only; keeps CI downloads enabled. "
+                            "Switching caches triggers a rebuild on the next local compile")
         p.add_argument("--limit", type=int, default=300, metavar="SECONDS", help="longest time the checks may take")
         p.add_argument("--stay", action="store_true", help="stay on the test kernel after checks until you restart")
     for name, action, text in (

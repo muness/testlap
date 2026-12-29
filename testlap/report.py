@@ -74,11 +74,16 @@ def not_tested(result, lap):
     return missing + ["A second boot, daily use, or power use."]
 
 
+_FAST_NOTE = "Built locally with Aurora's distribution configuration, not the broader CI configuration."
+
+
 def text(result, lap):
     status, reason = verdict(result, lap)
     source = lap["source"]
     what = f"#{source['pr']}" if source.get("pr") else "commit"
     lines = [f"{WORDS[status]}: {what} at {source['commit'][:12]}. {reason}", ""]
+    if source.get("fast"):
+        lines += [_FAST_NOTE, ""]
     lines += [f"  {STATUS.get(c['status'], 'no clear result')}: {c['title']}. {c['summary']}" for c in result.get("checks", [])]
     lines += ["", "Not tested:"] + [f"  - {thing}" for thing in not_tested(result, lap)]
     if status != "pass" and result.get("reached_linux"):
@@ -93,6 +98,8 @@ def row(result, lap):
     word = {"pass": "**passed**" if own_checks(lap) else "**passed, general check only**", "fail": "**failed**",
             "inconclusive": "**no clear result**, please don't count this one"}[status]
     lines = [f"**Hardware row:** {mac(machine)} at `{source['commit'][:12]}`: {word}.", "", public(reason), ""]
+    if source.get("fast"):
+        lines += [_FAST_NOTE, ""]
     if result.get("checks"):
         lines += ["| Check | Result | Details |", "|---|---|---|"]
         lines += [f"| {cell(c['title'])} | {STATUS.get(c['status'], 'no clear result')} | {cell(c['summary'])} |"

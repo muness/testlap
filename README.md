@@ -20,7 +20,23 @@ normal system and gives you a result to post.
 
 `testlap cancel` calls off a lap that has not started. `testlap status` lists them.
 
-If no finished build can be downloaded, the kernel is built on your Mac. That needs 40 GB of free space the first time.
+## Choose a build
+
+`pr` first looks for a CI build of the exact commit. If none is available, or you pass `--build-here`,
+it builds locally with `aurora_defconfig`. `rev` always builds locally. Allow 40 GB free for the first local build.
+
+For a focused comparison, use the same build profile and compiler cache for both commits:
+
+    bin/testlap rev HEAD~1 --source ~/src/linux --fast --compiler-cache ccache
+    bin/testlap rev HEAD --source ~/src/linux --fast --compiler-cache ccache
+
+- `--fast` on `pr` or `rev` forces a local build with the commit's Aurora distribution configuration.
+  The same checks run, but the kernel covers less than the broad CI configuration. Fast laps have separate
+  kernel releases, build directories and names (`pr7648-dist-df26a0fe` or `rev-dist-df26a0fe`).
+- `--compiler-cache ccache` or `--compiler-cache sccache` wraps Clang for local builds only. Use a trusted,
+  installed tool with its usual settings. Caching is off by default. Changing wrappers triggers a rebuild.
+  This option alone still lets `pr` download a CI build.
+- `--jobs N` sets the number of parallel build jobs.
 
 ## Try a local commit or test by hand
 

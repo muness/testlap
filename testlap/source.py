@@ -486,10 +486,33 @@ def options(text):
     return dict(re.findall(r"^(CONFIG_\w+)=(.*)$", text, re.M))
 
 
-def configure(lap_id, commit, source=None, jobs=None, progress=print, repo=REPO, log=None):
+def object_dir(fast):
+    # Switching profiles in one output tree invalidates most of the previous build.
+    return cache_dir() / ("objects-dist" if fast else "objects")
+
+
+def distribution_config(configs, make):
+    """Use the approved tree's distribution recipe, not the host's currently loaded modules."""
+    targets = ("aurora_dist_defconfig", "asahi.config", "aurora-dist.config")
+    missing = [name for name in targets if not (configs / name).is_file()]
+    require(not missing, f"This commit lacks {', '.join(missing)}. Try again without --fast.")
+    make(*targets)
+    # As in Aurora's distribution check, the last fragment wins, including explicit exclusions.
+    wanted = {}
+    for name in targets[1:]:
+        text = (configs / name).read_text()
+        wanted.update(options(text))
+        wanted.update(dict.fromkeys(re.findall(r"^# (CONFIG_\w+) is not set$", text, re.M), "n"))
+    return wanted
+
+
+def configure(lap_id, commit, source=None, jobs=None, progress=print, repo=REPO, log=None, *,
+              fast=False, compiler_cache=None):
     """Get the source and configure it. Return (make, object folder, release, where the configuration came from)."""
-    cache = cache_dir()
-    tree, out = cache / "linux", cache / "objects"
+    if compiler_cache is not None:
+        require(compiler_cache in ("ccache", "sccache") and shutil.which(compiler_cache),
+                f"Install {compiler_cache} or omit --compiler-cache.")
+    tree, out = cache_dir() / "linux", object_dir(fast)
     get_source(tree, commit, source, repo, progress)
     out.mkdir(exist_ok=True)
     suffix = f"-testlap-{lap_id}"
@@ -498,6 +521,9 @@ def configure(lap_id, commit, source=None, jobs=None, progress=print, repo=REPO,
     argv = ["nice", "-n", "10", "make", "-C", tree, f"O={out}", "ARCH=arm64", "LLVM=1", f"LOCALVERSION={suffix}",
             # The kernel says who built it, and its log ends up in public reports.
             "KBUILD_BUILD_USER=testlap", "KBUILD_BUILD_HOST=testlap", f"-j{jobs}"]
+    if compiler_cache:
+        argv.append(f"CC={compiler_cache} clang")
+        progress(f"Using {compiler_cache} for the kernel's C compiler.")
 
     def make(*args):
         with open(log or os.devnull, "a", encoding="utf-8") as f:
@@ -506,7 +532,11 @@ def configure(lap_id, commit, source=None, jobs=None, progress=print, repo=REPO,
                                       f"The reason is near the end of {log}")
 
     configs, running = tree / "arch/arm64/configs", Path("/proc/config.gz")
-    if (configs / "aurora_defconfig").is_file() and (configs / "asahi.config").is_file():
+    if fast:
+        config_from = "Aurora distribution configuration (aurora_dist_defconfig, asahi.config, aurora-dist.config)"
+        progress(f"Building with the {config_from}.")
+        wanted = distribution_config(configs, make)
+    elif (configs / "aurora_defconfig").is_file() and (configs / "asahi.config").is_file():
         make("aurora_defconfig", "asahi.config")
         config_from = "the project's configuration in this commit (aurora_defconfig and asahi.config), as in CI"
         wanted = options((configs / "asahi.config").read_text())
@@ -523,7 +553,7 @@ def configure(lap_id, commit, source=None, jobs=None, progress=print, repo=REPO,
         "--set-str", "SYSTEM_TRUSTED_KEYS", "")
     make("olddefconfig")
     have = options((out / ".config").read_text())
-    lost = sorted(k for k, v in wanted.items() if v != "n" and have.get(k) != v)
+    lost = sorted(k for k, v in wanted.items() if have.get(k, '""' if v == '""' else "n") != v)
     if "CONFIG_RUST" in {*have, *lost}:
         # Kconfig accepts broken Rust tools; without this the build stops much later.
         check = subprocess.run([*argv, "rustavailable"], capture_output=True, text=True)
@@ -538,7 +568,8 @@ def configure(lap_id, commit, source=None, jobs=None, progress=print, repo=REPO,
     return make, out, release, config_from
 
 
-def build_local(lap_dir, commit, source=None, jobs=None, progress=print, repo=REPO):
+def build_local(lap_dir, commit, source=None, jobs=None, progress=print, repo=REPO, *,
+                fast=False, compiler_cache=None):
     """Build in Testlap's cache. With repo=None, the approved commit must be available in `source` locally."""
     lap_dir, cache = Path(lap_dir), cache_dir()
     require(COMMIT.fullmatch(commit), f"Not a full commit: {commit}")
@@ -551,16 +582,19 @@ def build_local(lap_dir, commit, source=None, jobs=None, progress=print, repo=RE
         except BlockingIOError:
             raise Refuse("Testlap is already building a kernel. Wait for it to finish.") from None
         # The objects of an earlier build are used again, so they need no new space.
-        if not (cache / "objects/vmlinux").exists():
+        if not (object_dir(fast) / "vmlinux").exists():
             need_space(cache, BUILD_SPACE, "Building a kernel")
         with new_build(lap_dir) as part:
             log = lap_dir / "build.log"
             log.write_text("")
             progress("Building runs this commit's own build scripts on this Mac, as you.")
-            make, out, release, config_from = configure(lap_dir.name, commit, source, jobs, progress, repo, log)
+            make, out, release, config_from = configure(lap_dir.name, commit, source, jobs, progress, repo, log,
+                                                       fast=fast, compiler_cache=compiler_cache)
             progress(f"Compiling {release}. This can take hours on a small Mac. Log: {log}")
+            start = time.monotonic()
             make("Image", "modules", "dtbs")
-            progress("Packing it")
+            compiled = time.monotonic()
+            progress(f"Compiled in {compiled - start:.0f}s. Packing it.")
             stage = part / "raw"
             make(f"INSTALL_MOD_PATH={stage}", "INSTALL_MOD_STRIP=1", "modules_install")
             make(f"INSTALL_DTBS_PATH={part / 'dtbs'}", "dtbs_install")
@@ -573,6 +607,7 @@ def build_local(lap_dir, commit, source=None, jobs=None, progress=print, repo=RE
             shutil.copyfile(out / ".config", part / "config")
             record = finish(part, modules_release, {
                 "origin": "local", "repo": repo, "commit": commit, "built_commit": commit, "merged_with": None,
-                "run_url": None, "config_from": config_from})
+                "run_url": None, "config_from": config_from, "fast": fast, "compiler_cache": compiler_cache,
+                "compile_seconds": round(compiled - start), "pack_seconds": round(time.monotonic() - compiled)})
             require(record["release"] == release, f"Built {record['release']} instead of {release}.")
     return {**record, "release_installed": release_installed(record["release"])}

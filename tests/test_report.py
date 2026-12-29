@@ -99,6 +99,15 @@ class Report(unittest.TestCase):
         self.assertIn("**passed, general check only**", row.splitlines()[0])
         self.assertIn("- What the change itself does.", row)
 
+    def test_only_fast_laps_disclose_distribution_configuration(self):
+        data = lap("health")
+        data["source"].update(origin="local", run_url=None)
+        for render in (report.text, report.row):
+            self.assertNotIn("distribution configuration", render(result(HEALTH), data))
+        data["source"]["fast"] = True
+        for render in (report.text, report.row):
+            self.assertIn("Aurora's distribution configuration", render(result(HEALTH), data))
+
     def test_interactive_revision_does_not_claim_manual_verification(self):
         data = lap("health")
         data["source"].update(pr=None, repo=None, origin="local", run_url=None)

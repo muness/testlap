@@ -20,7 +20,7 @@ HEAD = b"code".ljust(0x38, b"\0") + b"ARM\x64" + b"more code\0" + bundle.STOCK_L
 UBOOT = HEAD + STOCK + b"\0" + b"0123456789ABCDEF"
 AURA = b"\0" * 64 + b"##aura_ver##1.0.0b18-gabcdef12\0" + b"STACKBOT"
 LAP, COMMIT = "pr7648-0123abcd", "0123abcd" + "0" * 32
-LONGEST = "pr1234567-12345678"
+LONGEST = "pr1234567-dist-12345678"
 RELEASE = "7.4.0-testlap-0123abcd"
 
 
@@ -157,6 +157,61 @@ class MakeTest(unittest.TestCase):
             self.assertEqual(manifest["source"]["commit"], COMMIT)
             self.assertEqual(manifest["checks"], ["health"])
             self.assertIn(b"chosen.testlap,lap=rev-0123abcd\n", (local / "bundle/stage2.bin").read_bytes())
+
+    def test_fast_pr_and_ci_builds_of_one_commit_are_separate(self):
+        found = dict(json.loads((self.lap / "plan.json").read_text())["source"], state="OPEN", author="a")
+        record = self.lap / "build/build.json"
+        record.unlink()
+
+        def build_local(lap, commit, *, fast, compiler_cache, **kwargs):
+            release = f"7.4.0-testlap-{lap.name}"
+            image = (self.lap / "build/Image").read_bytes().replace(RELEASE.encode(), release.encode())
+            self.put(lap / "build/Image", image)
+            self.put(lap / "build/modules.tar.zst", b"modules")
+            self.put(lap / "build/board.dtb", device_tree())
+            self.put(lap / "build/build.json", json.dumps({
+                **self.built, "commit": commit, "release": release, "origin": "local", "run_url": None,
+                "fast": fast, "compiler_cache": compiler_cache}).encode())
+
+        argv = ["pr", "7648", "--approve", COMMIT, "--compiler-cache", "ccache"]
+        with (mock.patch.object(cli.machine, "load", return_value=self.machine),
+              mock.patch.object(cli.source, "resolve", return_value=found),
+              mock.patch.object(cli.source, "pick_dtb"),
+              mock.patch.object(cli.source, "find_build", return_value=self.built) as find,
+              mock.patch.object(cli.source, "fetch", side_effect=lambda lap, build: record.write_text(json.dumps(build))),
+              mock.patch.object(cli.source, "build_local", side_effect=build_local),
+              mock.patch.object(cli, "lap_dir", side_effect=lambda name: self.lap.parent / name),
+              mock.patch.object(cli.os, "geteuid", return_value=1000),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(cli.main(argv + ["--fast"]), 0)
+            find.assert_not_called()
+            dist = self.lap.with_name("pr7648-dist-0123abcd")
+            self.assertEqual(json.loads((dist / "build/build.json").read_text())["compiler_cache"], "ccache")
+            self.assertEqual(cli.main(argv), 0)
+            self.assertEqual(json.loads((self.lap / "bundle/lap.json").read_text())["source"]["origin"], "ci")
+            self.assertIs(json.loads((dist / "bundle/lap.json").read_text())["source"]["fast"], True)
+
+    def test_rev_rejects_another_profile_or_commit_before_using_cached_files(self):
+        found = dict(repo=None, pr=None, commit=COMMIT, title="Local test", base=None, files=[])
+        with (mock.patch.object(cli.machine, "load", return_value=self.machine),
+              mock.patch.object(cli.source, "resolve_local", return_value=found),
+              mock.patch.object(cli.source, "pick_dtb") as pick,
+              mock.patch.object(cli, "lap_dir", side_effect=lambda name: self.lap.parent / name),
+              mock.patch.object(cli.os, "geteuid", return_value=1000),
+              redirect_stdout(io.StringIO())):
+            collision = COMMIT[:8] + "a" * 32
+            for name, flags, changes, reason in (
+                    ("rev-dist-0123abcd", ["--fast"], {}, "profile"),
+                    ("rev-0123abcd", [], {"fast": True}, "profile"),
+                    ("rev-dist-0123abcd", ["--fast"],
+                     {"fast": True, "commit": collision, "built_commit": collision}, "commit")):
+                lap = self.lap.with_name(name)
+                self.put(lap / "build/build.json", json.dumps({**self.built, "origin": "local", **changes}).encode())
+                with mock.patch("sys.stderr", new=io.StringIO()) as errors:
+                    self.assertEqual(cli.main(["rev", "HEAD", "--approve", COMMIT, "--compiler-cache", "sccache", *flags]), 1)
+                self.assertIn(reason, errors.getvalue())
+                self.assertFalse((lap / "plan.json").exists())
+            pick.assert_not_called()
 
     def test_result_alone_or_old_ack_does_not_say_desktop_is_ready(self):
         plan = self.lap / "plan.json"

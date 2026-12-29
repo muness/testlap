@@ -119,7 +119,8 @@ def make(lap_dir, machine, limit):
     files = {str(p.relative_to(new)): sha256(p) for p in sorted(new.rglob("*")) if p.is_file()}
     write_json(new / "lap.json", {
         "schema": 1, "id": lap_id, "limit": limit, "stay": plan.get("stay", False),
-        "source": {**source, "origin": built["origin"], "run_url": built.get("run_url")},
+        "source": {**source, "origin": built["origin"], "run_url": built.get("run_url"),
+                   "fast": built.get("fast", False)},
         "machine": machine, "release": release, "checks": plan["checks"], "files": files})
     shutil.rmtree(lap_dir / "bundle", ignore_errors=True)
     new.rename(lap_dir / "bundle")

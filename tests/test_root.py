@@ -275,6 +275,12 @@ class WholeLap(RootTest):
 
 
 class Refusals(RootTest):
+    def test_dist_lap_names(self):
+        for name in ("pr1234567-dist-12345678", "rev-dist-0123abcd"):
+            self.done("status", name)
+        for name in ("pr12345678-dist-12345678", "rev-dist-dist-0123abcd", "rev-dist-0123abcd/.."):
+            self.refused("not a lap name", "status", name)
+
     def test_arming(self):
         self.refused("is not installed", "arm", LAP)
         self.install()

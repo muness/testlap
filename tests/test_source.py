@@ -156,6 +156,23 @@ class LocalRevision(Temp):
         self.assertEqual({p.name for p in tree.glob("*.c")}, {"base.c", "fix.c"})
         self.assertEqual((self.checkout / "fix.c").read_text(), "Unstaged")
 
+    def test_fast_on_an_older_tree_does_not_use_host_or_ci_settings(self):
+        cache = self.lap.parent / "cache-root"
+        cache.mkdir()
+        with mock.patch.object(source, "cache_dir", return_value=cache):
+            broad = source.object_dir(False)
+            broad.mkdir()
+            previous = broad / ".config"
+            previous.write_text("keep this build")
+            with self.assertRaisesRegex(Refuse, "without --fast"):
+                source.configure("rev-dist-" + self.root[:8], self.root, self.checkout, repo=None,
+                                 progress=lambda _: None, fast=True)
+            self.assertEqual(previous.read_text(), "keep this build")
+
+    def test_missing_compiler_cache_fails_before_changing_the_build_tree(self):
+        with mock.patch.dict(os.environ, PATH=""), self.assertRaisesRegex(Refuse, "Install sccache"):
+            source.configure(self.lap.name, self.root, self.checkout, repo=None, compiler_cache="sccache")
+
     def test_never_clean_the_checkout_given_as_source(self):
         extra = self.checkout / "unsaved.c"
         extra.write_text("work")
