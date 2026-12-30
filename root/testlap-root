@@ -261,7 +261,9 @@ def detect(machine, profile):
     return found
 
 
-def install(paths, source, manifest):
+def install(paths, source, manifest, running=None):
+    require((text("proc/device-tree/chosen/testlap,lap") or None) == running and paths.id != running,
+            "The running trial cannot be replaced. Use a completed manual handoff or return to normal.")
     note = paths.read_note()
     if note and note["complete"]:
         require(not paths.used(), f"{paths.id} has had its lap. To run it again: testlap remove {paths.id}, "
@@ -272,7 +274,6 @@ def install(paths, source, manifest):
     if note:
         protect_queue(paths)
         clear(paths)    # what an interrupted install left
-    require(not text("proc/device-tree/chosen/testlap,lap"), "This Mac is in the middle of a lap. Wait until it has restarted.")
     for path in (paths.lib, paths.uki):
         require(not path.exists(), f"{path} is in the way, and Testlap did not put it there.")
 
@@ -287,14 +288,14 @@ def install(paths, source, manifest):
     note = {"manifest": manifest, "complete": False, "release": None, "uki": None}
     write_json(paths.note, note)
     try:
-        install_files(paths, source, manifest, note, group)
+        install_files(paths, source, manifest, note, group, running)
     except BaseException:
         clear(paths)
         raise
     print(f"{paths.id} is installed. It does not start until it is armed.")
 
 
-def install_files(paths, source, manifest, note, group):
+def install_files(paths, source, manifest, note, group, running):
     copy, work = paths.state / "bundle", paths.state / "work"
     lap = take_bundle(source, copy, manifest)
     require(lap["id"] == paths.id and lap["schema"] == 1, "The manifest is for another lap.")
@@ -304,7 +305,7 @@ def install_files(paths, source, manifest, note, group):
     shutil.copyfile(copy / "testlap-boot", paths.lib / "testlap-boot")
     shutil.copyfile(copy / "lap.json", paths.lib / "lap.json")
 
-    found = make_kernel(paths, lap, note, copy, work)
+    found = make_kernel(paths, lap, note, copy, work, running)
     require(free(paths.uki.parent) >= (work / "uki").stat().st_size + BOOT_RESERVE, "/boot is too full for the test kernel.")
     note["uki"] = digest(work / "uki")
     write_json(paths.note, note)
@@ -330,11 +331,16 @@ def install_files(paths, source, manifest, note, group):
     write_json(paths.note, note)
 
 
-def make_kernel(paths, lap, note, copy, work):
+def make_kernel(paths, lap, note, copy, work, running):
     release = lap["release"]
     with package(paths) as (bundle, machine):
         found = detect(machine, lap["machine"])
-        problems = machine.problems(found)
+        if running:
+            require(hasattr(machine, "installation_problems"),
+                    "Prepare the lap again with a Testlap version that supports a manual handoff.")
+            problems = machine.installation_problems(found, running)
+        else:
+            problems = machine.problems(found)
         require(not problems, " ".join(problems))
 
         modules = paths.modules(release)
@@ -541,36 +547,78 @@ def stage_helper(paths, source, lap):
     sync(helper)
 
 
-def queue(first, items):
+def manual_handoff(name, expected_boot, group):
+    """Fresh authorization, not an extension of the running kernel's approval."""
+    paths = Paths(name)
+    require(name == text("proc/device-tree/chosen/testlap,lap") and expected_boot == boot_id(),
+            "The running trial changed before authorization.")
+    data, _ = checked(paths)
+    require(os.geteuid() != 0 or paths.state.stat().st_gid == group, "Another user installed the running trial.")
+    if paths.queue.exists():
+        link = json.loads(paths.queue.read_bytes())
+        require(link["next"] is None and link["order"][-1] == name and link["index"] == len(link["order"]) - 1,
+                "Finish the already approved queue first.")
+    with package(paths):
+        boot = boot_part(paths)
+        lap = boot.Lap(name, ROOT)
+        require(lap.is_running() and boot.ready_to_stay(lap, data, lap.staying),
+                "This boot has not completed its manual handoff safely.")
+    returned = json.loads((paths.state / "returned.json").read_bytes())
+    require(returned["boot_id"] != expected_boot and returned["restored_boot_id"] == expected_boot
+            and returned["esp"] == data["machine"]["esp"]["partuuid"]
+            and returned["trial_path"] == data["machine"]["trial_path"],
+            "The running trial did not restore this Mac's boot setup.")
+    baseline = json.loads((paths.state / "baseline.json").read_bytes())
+    require(baseline.get("health", {}).get("release") == data["machine"]["normal"]["release"],
+            "The daily baseline is missing or for a different kernel. Return to normal first.")
+    return returned, baseline
+
+
+def queue(first, items, from_stay=None):
     require(items and items[0][0] == first.id, "The first --item must be the lap to arm.")
     order = [name for name, *_ in items]
     manifests = {name: manifest for name, _, manifest, _ in items}
     require(len(order) == len(manifests), "A lap can appear only once in a queue.")
     require(all(re.fullmatch(r"[0-9a-f]{64}", m) for m in manifests.values()), "Invalid manifest digest.")
     members = [Paths(name) for name in order]
-    require(not text("proc/device-tree/chosen/testlap,lap"), "Restart into your normal system before starting a queue.")
     no_pending()
     uid, group = caller()
+    running = text("proc/device-tree/chosen/testlap,lap") or None
+    returned = None
+    if from_stay:
+        returned, saved = manual_handoff(*from_stay, group)
+        require(running not in order, "The running trial cannot be queued again.")
+    else:
+        require(not running, "A running trial requires a verified manual handoff.")
     batch = {"batch": os.urandom(16).hex(), "order": order, "manifests": manifests, "uid": uid}
 
     # No authority to continue (and no ESP writes) until every installation and baseline is ready.
     for index, (paths, (_, source, manifest, baseline)) in enumerate(zip(members, items)):
-        install(paths, Path(source), manifest)
+        install(paths, Path(source), manifest, running)
         require(os.geteuid() != 0 or paths.state.stat().st_gid == group,
                 f"{paths.id} was installed by another user. First: testlap remove {paths.id}")
-        save_baseline(paths, Path(baseline))
+        if running:
+            lap, _ = checked(paths, manifest)
+            require(lap["machine"]["normal"]["release"] == saved["health"]["release"],
+                    "The new trial has a different daily kernel. Return to normal first.")
+            facts = {key: saved[key] for key in lap["checks"] if key in saved and key != "dock"}
+            if "dock" in lap["checks"]:
+                facts["dock"] = json.loads(read_small(Path(baseline)))["dock"]
+            write_json(paths.state / "baseline.json", facts)
+        else:
+            save_baseline(paths, Path(baseline))
         if len(order) > 1:
             lap, note = checked(paths, manifest)
             if index + 1 < len(order):
                 stage_helper(paths, Path(source), lap)
             if index:
                 with package(paths) as (_, machine):
-                    preflight(paths, lap, note, machine, None)
+                    preflight(paths, lap, note, machine, running)
                 require(digest(paths.state / "stage2.bin") == lap["files"]["stage2.bin"],
                         f"The trial boot image for {paths.id} is damaged.")
 
     if len(order) == 1:
-        arm(first)
+        arm(first, running=running, returned=returned)
         return
     try:
         for index, paths in enumerate(members):
@@ -578,7 +626,7 @@ def queue(first, items):
             if os.geteuid() == 0:
                 os.chown(paths.queue, 0, group)
             paths.queue.chmod(0o640)
-        arm(first, link=member(batch, 0))
+        arm(first, link=member(batch, 0), running=running, returned=returned)
     except BaseException:
         forget_batch(order, batch["batch"])
         raise
@@ -693,6 +741,7 @@ def main(argv=None):
     parser.add_argument("command", choices=("queue", "install", "arm", "cancel", "remove", "status"))
     parser.add_argument("id")
     parser.add_argument("--item", action="append", nargs=4, metavar=("ID", "BUNDLE", "MANIFEST", "BASELINE"))
+    parser.add_argument("--from-stay", nargs=2, metavar=("LAP", "BOOT_ID"))
     parser.add_argument("--bundle", type=Path)
     parser.add_argument("--manifest")
     parser.add_argument("--baseline", type=Path)
@@ -704,7 +753,7 @@ def main(argv=None):
             paths = Paths(args.id)
             require(args.command == "queue" or not args.item, "--item is only used with queue.")
             if args.command == "queue":
-                queue(paths, args.item)
+                queue(paths, args.item, args.from_stay)
             elif args.command == "install":
                 require(args.bundle and re.fullmatch(r"[0-9a-f]{64}", args.manifest or ""),
                         "install needs --bundle and --manifest.")

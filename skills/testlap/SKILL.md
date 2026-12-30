@@ -48,6 +48,11 @@ required. A fresh agent uses the same handoff. If `testlap` isn't on PATH, use `
 - With an `advance` target, first finish the physical check and save observations; verify the **successor's**
   setup, then run `testlap next TARGET` yourself. It arms only the previously authorized successor, not a
   new build. Confirm READY before asking for the restart. A normal restart without advancing ends the chain.
+- A finished final `--stay` lap can start an approved **new** batch directly. Keep the current lap in
+  the plan, append the builds, record observations and verify the physical setup. If `resume` shows
+  `to_arm` instead of `advance`, run `testlap run FIRST` with that exact ID. Expect fresh system
+  authorization and wait for READY. Do not ask for an intermediate daily boot just to stage the batch.
+  Health uses the saved daily baseline; the dock reference is the hardware at authorization time.
 - On normal return, reconcile evidence. If an approved lap remains unstaged, verify the setup and run
   `testlap run` yourself. On interruption or refusal diagnose first. Never retry a denied authorization.
   If finished, summarize what passed and what remains untested.
@@ -67,7 +72,7 @@ Only request a particular session when the tester asks and the agent supports it
    Only committed changes are built. Add `--stay` to either preparation command for a hands-on trial.
    For a two-screen dock routing comparison, prefer `--dock` on **each** `pr` or `rev` instead.
    It boots to the console, not a graphical login. Keep the same Thunderbolt dock and two external DP
-   monitors on one card connected from normal-kernel baseline through return. Warn that screens cycle.
+   monitors on one card connected from arming through return. Warn that screens cycle.
    Run the full ordered plan in one authorization. No login, replug, agent or `next` between these boots;
    disk unlock may still be required. Never combine this with an undocked boot instruction.
    Compare `testlap report LAP` and the saved dock facts (controllers, readback, boot vs exercise events)

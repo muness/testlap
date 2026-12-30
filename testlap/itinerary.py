@@ -97,7 +97,7 @@ def _step(name, spec, current, state, ready):
 
 def live_queue(current, results):
     """Old installation records do not prove that any kernel is queued."""
-    owner = current or next((p.parent.name for p in results.glob('*/pending.json')), None)
+    owner = next((p.parent.name for p in results.glob('*/pending.json')), current)
     if owner:
         record = results / owner / 'queue.json'
         if record.is_file():
@@ -168,8 +168,12 @@ def snapshot(selected, current, results, ready):
                     after += ' Restart when done.'
             if stopped:
                 after += f" Review {stopped['id']} before continuing."
-            elif upcoming:
-                after += f" The agent can stage {upcoming['id']} from there."
+            elif upcoming and not waiting and steps.index(upcoming) > steps.index(active):
+                to_arm = upcoming['id']
+                command = 'testlap run ' + to_arm
+                after += f" To start {to_arm} directly instead, authorize a new batch before restarting."
+                if upcoming['boot_setup']:
+                    after += ' Before arming: ' + upcoming['boot_setup']
             else:
                 after += ' No further test is scheduled.'
     elif current:
@@ -227,6 +231,8 @@ def review(view):
             return 'Stop: the running trial is outside this selection. Identify it with testlap status.'
         if any(s['phase'] == 'pending' for s in view['steps']):
             return 'Next trial pending. Confirm READY and the physical setup before the tester restarts.'
+        if view['to_arm']:
+            return 'Finish the manual observations. For an approved new batch, run the indicated command before restarting.'
         return ('Inspect the kernel, checks and devices. Ask only for missing physical observations. '
                 'Record them before advancing an approved queue; never advance on readiness alone.')
     if view['to_arm']:

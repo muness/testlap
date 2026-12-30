@@ -156,7 +156,7 @@ def prepare(args):
 
 def run(args):
     """Stage the selected, unrun suffix in one privileged operation. Never infer a queue from build dates."""
-    require(not running_lap(), "Already in a trial. See testlap resume before changing the next boot.")
+    current = running_lap()
     selected = itinerary.load()
     planned = bool(selected)
     if not selected:
@@ -173,6 +173,13 @@ def run(args):
     steps = [s for s in view["steps"] if s["phase"] == "planned"]
     items = []
     facts = {}
+    if current:
+        require(current == view["running"] and args.lap == first and manual_ready(RESULTS / current),
+                "Finish the manual lap, then explicitly name the new first lap. See testlap resume.")
+        items.extend(("--from-stay", current, Path("/proc/sys/kernel/random/boot_id").read_text().strip()))
+        facts = read_json(lap_dir(current) / "baseline.json")
+        facts.pop("dock", None)
+        print("Reusing the saved daily baseline. The system will verify the completed handoff before installation.")
     for step in steps:
         lap = lap_dir(step["id"])
         manifest = lap / "bundle/lap.json"
@@ -182,13 +189,23 @@ def run(args):
         print(f"{lap.name}: {step['commit']} · {step['release']}\nManifest: {digest}")
         baseline = lap / "baseline.json"
         missing = [name for name in data["checks"] if name not in facts]
-        if missing:
+        if current:
+            require(facts.get("health", {}).get("release") == data["machine"]["normal"]["release"],
+                    "Missing or mismatched daily baseline. Return to your normal kernel first.")
+            modules = checks.modules()
+            require(not any(n != "dock" and hasattr(modules[n], "baseline") for n in missing),
+                    "A new check needs a fresh daily baseline. Return to your normal kernel first.")
+            if "dock" in missing:
+                from .checks import dock
+                facts["dock"] = dock.snapshot(Path("/")) | {"reference_release": view["kernel"]}
+                print(f"Matching dock and display identities against the current setup on {view['kernel']}.")
+        elif missing:
             facts.update(checks.baseline(missing, data["machine"], Path("/")))
         if "dock" in data["checks"]:
             from .checks import dock
             require(dock.valid_baseline(facts.get("dock")),
-                    "Connect the Thunderbolt dock and exactly two external DP displays on one card "
-                    "on your normal kernel. Testlap needs readable monitor and router identities. Nothing armed.")
+                    "Connect the Thunderbolt dock and exactly two external DP displays on one card. "
+                    "Testlap needs readable monitor and router identities. Nothing armed.")
         write_json(baseline, {k: facts[k] for k in data["checks"] if k in facts})
         items.extend(("--item", lap.name, manifest.parent, digest, baseline))
     order = " → ".join(s["id"] for s in steps)

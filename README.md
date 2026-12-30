@@ -108,7 +108,7 @@ the preceding lap when someone needs to act. `plan --clear` forgets an inactive 
 ### Compare two dock fixes without signing in
 
 Use `--dock` on `pr` or `rev` instead of `--stay`. With both screens attached, prepare the exact
-commits you reviewed, put them in order, then stage the batch from your normal kernel:
+commits you reviewed, put them in order, then stage the batch:
 
 ```sh
 bin/testlap rev "$FIRST" --source ~/src/linux --approve "$FIRST" --dock
@@ -119,7 +119,7 @@ bin/testlap run
 
 `FIRST` and `SECOND` are full commit hashes. Keep the Thunderbolt dock and exactly two external DP
 monitors connected to the same graphics card throughout. Testlap matches their hashed identities
-against the normal boot. It needs `libdrm` and `dmesg`. Only these trial images start in console mode.
+against the hardware present when you arm. It needs `libdrm` and `dmesg`. Only these trial images start in console mode.
 The displays will blank briefly. Testlap enables the higher-numbered DP connector first, adds the
 other, then cycles that output while checking the first stays active. It records the controller,
 preferred mode, framebuffer, link state and kernel events. A failed modeset is useful evidence:
@@ -127,6 +127,12 @@ the next approved kernel runs automatically. The final restart returns to the da
 
 This checks kernel scanout, not visible pixels, the desktop's assignment policy or a cable replug.
 Use a separate `--stay` lap to confirm those.
+
+**Already finishing a `--stay` lap?** Keep it in the plan and append the fresh builds. After the manual
+handoff, if no successor was previously approved, `bin/testlap run FIRST` authorizes that new batch
+without a trip back through the daily kernel. Use the next lap ID shown by `resume`. Testlap checks
+the restored boot marker and reuses the saved daily health baseline. It records the dock identities
+from the current setup separately. If an approved successor exists, use `next` instead.
 
 ### 2. Save your work and start the lap
 

@@ -205,6 +205,11 @@ def detect(root=Path("/"), trial_path=None, aura=None, uboot=None):
 
 def problems(profile):
     """Why this Mac cannot be used yet, in plain words; empty when it can."""
+    return installation_problems(profile, None)
+
+
+def installation_problems(profile, running):
+    """Only the privileged queue installer can supply a verified current lap."""
     if not profile["board"] or not profile["soc"]:
         return ["This is not an Apple silicon Mac running Linux."]
     loader, esp, boot, tools = (profile[k] for k in ("loader", "esp", "boot", "tools"))
@@ -214,7 +219,8 @@ def problems(profile):
         if not good:
             found.append(reason)
 
-    check(not profile["running_lap"],
+    check(profile["running_lap"] == running,
+          "The running lap changed during installation." if running else
           f"This Mac is in the middle of a lap ({profile['running_lap']}). Restart into your normal system first.")
     if profile["boot_security"] == "unknown":
         found.append("Aura does not say whether boot security is on, so it is not safe to go on. "

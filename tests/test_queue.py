@@ -102,6 +102,79 @@ class Queue(RootTest):
         self.assertEqual(self.starts, 4)
         self.assertEqual(BOOT.restart.call_count, 3)
 
+    def manual_end(self):
+        self.add(THIRD)
+        path = self.lap_dir / 'bundle/lap.json'
+        common.write_json(path, {**common.read_json(path), 'stay': True})
+        checks.baseline.return_value = {'health': {'release': NORMAL, 'origin': 'daily'}}
+        self.assertEqual(cli.main(['plan', LAP]), 0)
+        self.assertEqual(cli.main(['run']), 0, self.errors.getvalue())
+        self.assertTrue(self.start())
+        boot = 'proc/sys/kernel/random/boot_id'
+        self.mac.put(boot, Path('/' + boot).read_text())
+        cli.running_lap.return_value = LAP
+        self.boot('return')
+        with mock.patch.object(BOOT, 'request_stay', return_value=True):
+            self.boot('lap')
+        self.assert_put_back(None)
+        self.assertEqual(cli.main(['plan', LAP, SECOND, THIRD]), 0)
+        self.assertEqual(cli.main(['run', SECOND]), 1)  # no alarm acknowledgement
+        self.assertEqual(len(self.actions), 1)
+        common.write_json(self.states / LAP / 'staying.json', {'boot_id': Path('/' + boot).read_text().strip()})
+
+    def test_new_pair_from_final_manual_boot_without_a_daily_login(self):
+        self.manual_end()
+        from testlap.checks import dock
+        before = {'monitors': {'card1-DP-3': 'a' * 64, 'card1-DP-6': 'b' * 64}, 'routers': {'1-1': 'c' * 64}}
+        for name in (SECOND, THIRD):
+            path = common.lap_dir(name) / 'bundle/lap.json'
+            common.write_json(path, {**common.read_json(path), 'checks': ['dock', 'health']})
+        self.assertEqual(cli.main(['run']), 1)  # must name the new first lap
+        self.assertEqual(len(self.actions), 1)
+        common.write_json(self.lap_dir / 'baseline.json', {'health': {'release': NORMAL, 'origin': 'edited'}})
+        with mock.patch.object(dock, 'snapshot', return_value=before) as snapshot:
+            self.assertEqual(cli.main(['run', SECOND]), 0, self.errors.getvalue())
+            self.assertEqual(snapshot.call_count, 1)
+        self.assertEqual(len(self.actions), 2)
+        self.assertEqual(checks.baseline.call_count, 1)
+        self.assertEqual(self.marker(), ARMED)
+        self.assertEqual([s['phase'] for s in cli.boot_plan(cli.itinerary.load())['steps']],
+                         ['ready', 'pending', 'queued'])
+        checks.run_all.return_value = [{'name': 'dock', 'status': 'pass'}, {'name': 'health', 'status': 'pass'}]
+        for name in (SECOND, THIRD):
+            self.enter(name)
+            facts = common.read_json(self.states / name / 'baseline.json')
+            self.assertEqual(facts['health']['origin'], 'daily')
+            self.assertEqual(facts['dock']['monitors'], before['monitors'])
+            with self.member(name):
+                self.boot('lap')
+                self.assertEqual(self.result()['identity'], 'ok')
+        self.assertFalse(self.start())
+        self.assertEqual(self.starts, 4)
+        self.assertEqual(BOOT.restart.call_count, 2)
+
+    def test_new_batch_cannot_use_stale_proof_or_replace_an_expected_successor(self):
+        self.manual_end()
+        source = self.states / LAP
+        for path, changes in [('staying.json', {'boot_id': 'stale'}), ('returned.json', {'restored_boot_id': 'old'}),
+                              ('results/result.json', {'ended_by': 'limit'}), ('baseline.json', {'health': {}})]:
+            with self.subTest(path=path):
+                original = common.read_json(source / path)
+                common.write_json(source / path, {**original, **changes})
+                self.assertEqual(cli.main(['run', SECOND]), 1)
+                self.assertFalse((self.states / SECOND).exists())
+                self.assertIsNone(self.marker())
+                common.write_json(source / path, original)
+        link = source / 'queue.json'
+        common.write_json(link, {'order': [LAP, SECOND], 'index': 0, 'next': SECOND})
+        self.assertEqual(self.tool(*self.actions[-1])[0], 1)
+        self.assertFalse((self.states / SECOND).exists())
+        link.unlink()
+        self.set_marker(b'foreign')
+        self.assertEqual(cli.main(['run', SECOND]), 1)
+        self.assertEqual(self.marker(), b'foreign')
+        self.assertFalse(list(self.states.glob('*/pending.json')))
+
     def test_agent_can_advance_manual_boot_once_without_another_authorization(self):
         path = self.lap_dir / 'bundle/lap.json'
         common.write_json(path, {**common.read_json(path), 'stay': True})

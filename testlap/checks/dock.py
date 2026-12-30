@@ -34,12 +34,12 @@ def _edid(path):
     return sha256(raw).hexdigest()
 
 
-def _snapshot(ctx):
+def snapshot(root):
     monitors, routers = {}, {}
-    for dp in sorted(ctx.path("sys/class/drm").glob("card*-DP-*")):
+    for dp in sorted((root / "sys/class/drm").glob("card*-DP-*")):
         if DP.fullmatch(dp.name) and read(dp / "status") == "connected":
             monitors[dp.name] = _edid(dp / "edid")
-    for router in ctx.path("sys/bus/thunderbolt/devices").glob("*-*"):
+    for router in (root / "sys/bus/thunderbolt/devices").glob("*-*"):
         if ROUTER.fullmatch(router.name):
             identity = read(router / "unique_id")
             routers[router.name] = sha256(identity.encode()).hexdigest() if identity.strip("0-") else ""
@@ -49,7 +49,7 @@ def _snapshot(ctx):
 def baseline(ctx):
     if read(ctx.path("proc/device-tree/chosen/testlap,lap")):
         return {}
-    return _snapshot(ctx)
+    return snapshot(ctx.root)
 
 
 def valid_baseline(snapshot):
@@ -82,7 +82,7 @@ def _settle(ctx):
 
     def ready():
         nonlocal current
-        previous, current = current, _snapshot(ctx)
+        previous, current = current, snapshot(ctx.root)
         return (current == previous and valid_baseline(current)
                 and all(sorted(current[key].values()) == sorted(ctx.baseline[key].values())
                         for key in ("routers", "monitors")))
@@ -149,9 +149,9 @@ def run(ctx):
     facts["boot"] = boot
     text = _kernel(ctx)
     kernel = facts["kernel"] = {"boot": _events(ctx, "boot", text)} if text else {}
-    if not matched or _snapshot(ctx) != boot:
+    if not matched or snapshot(ctx.root) != boot:
         message = (f"Found {len(boot['routers'])} external Thunderbolt router(s) and {len(boot['monitors'])} DP monitor(s); "
-                   "the normal dock and monitor pair did not settle. No modeset attempted.")
+                   "the reference dock and monitor pair did not settle. No modeset attempted.")
         return Result("inconclusive", f"{message} {_summary(kernel) or 'No kernel log.'}", facts)
 
     # Apple creates the primary connectors before their secondaries. Follow
@@ -159,10 +159,12 @@ def run(ctx):
     names = sorted(boot["monitors"], key=lambda name: int(name.rsplit("-", 1)[1]))
     card = ctx.path("dev/dri") / names[0].split("-", 1)[0]
     connectors = [name.split("-", 1)[1] for name in names]
-    ctx.log(f"dock: matched normal dock and monitors; exercising {card.name} secondary {connectors[1]} first, "
+    ctx.log(f"dock: matched reference dock and monitors; exercising {card.name} secondary {connectors[1]} first, "
             f"cycling {connectors[0]}")
     kms = facts["kms"] = _kms.exercise(card, connectors, ctx.log)
-    after = facts["after"] = _snapshot(ctx)
+    after = facts["after"] = snapshot(ctx.root)
+    if reference := ctx.baseline.get("reference_release"):
+        facts["not_covered"].append(f"Dock identity on the daily kernel: hardware reference taken on {reference}")
     full = _kernel(ctx)
     status, summary = kms["status"], kms["summary"]
     # Ring wrap means the old prefix is gone. Never count boot messages again as
