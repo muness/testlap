@@ -142,10 +142,16 @@ Check open work, reviews and the requested hardware, failure sequence and pass c
    build profile, non-default boot options, baseline, reproduction steps, counts, relevant sanitized
    log excerpts and what was not tested. Separate tester observations from measured state. Report
    missing or inapplicable checks as such, never as zero. No raw journals, serials, IDs or private paths.
-3. For our PR use **What**, **Tested** (Mac at head SHA + result), **Risk** (one-/two-way door and
-   affected Macs), **Not yet**, then folded **Details** and **Evidence** with full base and head SHAs.
+3. For our PR fetch the [current template](https://github.com/aurora-silicon/.github/blob/main/.github/PULL_REQUEST_TEMPLATE.md).
+   Use **What**, **Tested** (Mac at head SHA + result), **Risk** (one-/two-way door and affected Macs),
+   **Not yet**, **Revert**, the review checklist, then folded **Details** and **Evidence**. Record full
+   base and head SHAs, booted kernel and Stage 2 hashes, test commands, results, redacted log excerpts
+   and CI link. Verify installed artifacts, not just build outputs. Separate the feature row from
+   the requested boot and smoke coverage across affected families. Leave unmet items unchecked.
    For a peer's PR prepare a `**Hardware row:**` comment. Show the exact target and text to the
    tester. Wait for explicit approval before publishing. A request to build or arm is not approval.
+   Keep the text local while awaiting results. Missing hardware evidence alone is not a reason
+   to open a GitHub draft under Aurora's checklist.
 4. Recheck the remote head before posting. If it moved, stop: rebuild and retest unless the current
    policy explicitly allows carrying the row forward. In that case give both SHAs, what changed and
    how equivalence was verified. Never claim the newer SHA actually ran. Check for an existing row.
