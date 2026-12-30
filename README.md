@@ -16,7 +16,10 @@ to start the test kernel. It doesn't build or install pull requests from the Aur
 
 Start from a working Aurora Linux installation on an Apple silicon Mac. Testlap currently targets Arch-based
 systems such as Omarchy with systemd and `mkinitcpio`. You'll need Python 3.11 or newer, `sudo` access and,
-for pull requests, a signed-in GitHub CLI (`gh`). No Python packages or AI agent required.
+for pull requests, a signed-in GitHub CLI (`gh`). The CLI needs no extra Python packages.
+
+Use a coding agent that can read the [Testlap skill](skills/testlap/SKILL.md) and run local commands.
+The agent guides each trial. You handle passwords, restarts and physical checks. Choose any agent or terminal.
 
 From the top of your Testlap checkout, run these as your regular user:
 
@@ -39,9 +42,12 @@ If `gh` isn't signed in, use `gh auth login`. For a local Git commit, [skip GitH
 
 ## Continuing with an agent
 
-After a restart, continue your agent session as usual. The [Testlap skill](skills/testlap/SKILL.md) tells the
-agent to run `bin/testlap resume` first, inspect the kernel, results and logs, and ask only for the next physical
-action or confirmation. Testlap doesn't start agents, send messages or depend on a particular terminal.
+After a restart, continue with your usual agent or start a different one. The test plan and evidence live
+on the Mac, not in the chat. Give a new agent this prompt from the Testlap checkout:
+
+> Read `skills/testlap/SKILL.md`, run `bin/testlap resume`, check the evidence and guide the next step.
+
+The agent checks the kernel, results and logs before asking for a physical action or confirmation.
 The agent gives you one action at a time and ready-to-paste commands when needed. Testlap never opens
 windows or sends notifications automatically. The terminal commands below also work without an agent.
 
@@ -184,5 +190,5 @@ bin/testlap rev HEAD --source ~/src/linux --fast --compiler-cache sccache --stay
 
 ## For contributors
 
-See the [boot and recovery design](docs/design.md), the [automatic checks](testlap/checks/) and the optional
+See the [boot and recovery design](docs/design.md), the [automatic checks](testlap/checks/) and the
 [agent skill](skills/testlap/SKILL.md). Run the harness tests with `python3 -m unittest discover -s tests`.

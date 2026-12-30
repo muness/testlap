@@ -11,7 +11,8 @@ A lap boots one kernel once, checks it and returns to the normal system.
 
 Assume you're continuing the trial. On “back”, a reboot, or a resumed session, **run `testlap resume` first**.
 Use `--json` for structured state. If there is no saved plan, check `testlap status` and use `testlap resume LAP`
-with the known ID, never the newest build by guesswork. Session restoration belongs to the agent, not Testlap.
+with the known ID, never the newest build by guesswork. No particular agent, terminal or chat history is
+required. A fresh agent uses the same handoff. If `testlap` isn't on PATH, use `bin/testlap` in the checkout.
 
 - Lead with **Current run N/total: label [lap ID]** and name the next boot explicitly. Use the live
   `current_line` and `kernel`, not the most recently built or planned kernel. On normal return say which
@@ -28,10 +29,11 @@ with the known ID, never the newest build by guesswork. Session restoration belo
 - On normal return, reconcile evidence before giving the next privileged command. On interruption diagnose first.
   If finished, summarize what passed and what remains untested.
 
-On Omarchy, prefer the agent's usual session restore. If a one-shot resume is requested, check
-`omarchy agent resume status --json` first and verify exact-session support for that agent with
-`omarchy-agent --check --agent NAME --session ID`. Never overwrite an existing resume or start a fresh
-chat in place of the current one. The continuation prompt is “Run testlap resume and lead the next step.”
+Session restoration belongs to the agent. If a one-shot handoff is requested on Omarchy, first check
+`omarchy agent resume status --json`. Don't overwrite an existing resume or duplicate an existing restore.
+Use `omarchy agent resume set` with the Testlap checkout as `--dir` and this `--prompt` for the configured
+default agent: “Read skills/testlap/SKILL.md, run bin/testlap resume and lead the next step.”
+Only request a particular session when the tester asks and the agent supports it.
 
 ## Starting a trial
 
