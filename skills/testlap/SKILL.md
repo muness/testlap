@@ -57,11 +57,41 @@ required. A fresh agent uses the same handoff. If `testlap` isn't on PATH, use `
   `testlap run` yourself. On interruption or refusal diagnose first. Never retry a denied authorization.
   If finished, summarize what passed and what remains untested.
 
-Session restoration belongs to the agent. If a one-shot handoff is requested on Omarchy, first check
-`omarchy agent resume status --json`. Don't overwrite an existing resume or duplicate an existing restore.
-Use `omarchy agent resume set` with the Testlap checkout as `--dir` and this `--prompt` for the configured
-default agent: “Read skills/testlap/SKILL.md, run bin/testlap resume and lead the next step.”
-Only request a particular session when the tester asks and the agent supports it.
+Session restoration belongs to the agent. Resume **this conversation**, not a new agent with a prompt.
+If the agent cannot reliably resume this exact session, wait for “back”. On Omarchy check
+`omarchy agent resume status --json` first. Never overwrite or duplicate a restore. A prompt alone
+does not select a session; use `--session` only with a known resumable ID and the matching agent.
+
+## When the run is for an Aurora Linux PR
+
+Before building, read the current [contributor rules](https://github.com/aurora-silicon/agent-guidelines/blob/main/AGENTS.md),
+[hardware row policy](https://github.com/aurora-silicon/agent-guidelines/blob/main/policy/merge-policy.md#3-hardware-rows)
+and [PR format](https://github.com/aurora-silicon/agent-guidelines/blob/main/policy/pr-structure.md).
+Check open work, reviews and the requested hardware, failure sequence and pass criteria.
+
+- **Our fix:** fetch `main` from `https://github.com/aurora-silicon/linux.git` (not the fork).
+  Record `git rev-parse FETCH_HEAD` immediately. Replay only the intended series onto that base
+  on an isolated branch. Finish tests, human DCO sign-offs and commit signing **before** hardware.
+  Prove the regression on the base and run the affected tests and their callers on the candidate.
+  Check the full base-to-head diff, including config and DT changes. Pin `HEAD=$(git rev-parse HEAD)`
+  in the Linux checkout. Build `testlap rev "$HEAD" --source "$PWD" --approve "$HEAD" --stay`
+  for a desktop trial. Publish that exact head, not a later cherry-pick, squash or amended commit.
+- **Someone else's PR:** check `gh pr view NUMBER -R aurora-silicon/linux --json state,headRefOid,title,author`.
+  Confirm it is open. Obtain approval for that exact head as below. Use `testlap pr`, not the
+  synthetic merge ref. Do not rebase another author's work or substitute a combined kernel.
+- Use the normal CI configuration unless the request specifies otherwise. No experimental flags,
+  debug patches, alternate userspace fixes or unrelated PRs. Check the prepared `bundle/cmdline`,
+  build record and `bundle/lap.json` under `${XDG_DATA_HOME:-$HOME/.local/share}/testlap/laps/LAP/`.
+  Match source and built SHA, release, profile and checks. Disclose non-default arguments including
+  Testlap's panic/watchdog safety settings; don't remove safeguards. Check live `/proc/cmdline`
+  and relevant module settings after boot. Redact identifiers before sharing.
+- Testlap selects checks for `rev` from the last commit's first-parent diff, not the whole series.
+  Design the actual reproducer separately. Keep controls comparable: port, devices, power, lid,
+  compositor, initial state and sequence. Record attempts and successes, including the **first**
+  failure before any recovery. For a desktop dock issue boot undocked, wait for manual readiness,
+  then connect once on the affected port. Record routing order, retries, errors, modes and visible
+  pictures before a separate replug. If the failing order never occurred, say so. A pre-login
+  `--dock` test or clean boot alone cannot prove desktop hotplug.
 
 ## Starting a trial
 
@@ -93,7 +123,32 @@ Only request a particular session when the tester asks and the agent supports it
    Automatic laps save results, arm the approved successor and restart themselves. With `--stay`, check
    readiness yourself after sign-in using `testlap resume`. Until handoff the Mac can restart automatically.
 4. After they are back: `testlap report LAP`. Tell them what passed, what failed and what was not tested.
-5. `testlap report LAP --row` prints the hardware row. Show it and post it only after they approve the text.
+5. Prepare the evidence below. A successful build is not a hardware row.
+
+## Post evidence only after approval
+
+1. Run `testlap report LAP` and `testlap report LAP --row`. The row is a **draft**: it omits manual
+   observations and may only cover general health. Match the booted release, result identity and
+   full commit to the bundle. Verify the actual baseline and return with `uname -r` and boot logs;
+   a menu label or “no Testlap kernel running” does not rule out fallback. Check errors, failed
+   units and SELinux denials through the end of the exercise, not just the automatic check.
+2. Name the board and SoC, exact head, result and scope in one sentence. Give system and OS firmware,
+   build profile, non-default boot options, baseline, reproduction steps, counts, relevant sanitized
+   log excerpts and what was not tested. Separate tester observations from measured state. Report
+   missing or inapplicable checks as such, never as zero. No raw journals, serials, IDs or private paths.
+3. For our PR use **What**, **Tested** (Mac at head SHA + result), **Risk** (one-/two-way door and
+   affected Macs), **Not yet**, then folded **Details** and **Evidence** with full base and head SHAs.
+   For a peer's PR prepare a `**Hardware row:**` comment. Show the exact target and text to the
+   tester. Wait for explicit approval before publishing. A request to build or arm is not approval.
+4. Recheck the remote head before posting. If it moved, stop: rebuild and retest unless the current
+   policy explicitly allows carrying the row forward. In that case give both SHAs, what changed and
+   how equivalence was verified. Never claim the newer SHA actually ran. Check for an existing row.
+   For our own branch verify the pushed SHA and GitHub's `commit.verification.verified` and `reason`
+   via `gh api repos/OWNER/linux/commits/SHA`; local Git status `U` alone does not settle this.
+5. Use `gh pr create` or `gh pr edit` for our PR body, `gh pr comment` for a peer's row, with
+   `-R aurora-silicon/linux --body-file FILE` and the approved text. Read back the PR or comment,
+   verify the evidence and head, and return the permalink. On an uncertain response check GitHub
+   before retrying. Never post an automatic pass for a failed, missing or inconclusive feature test.
 
 Rules:
 
