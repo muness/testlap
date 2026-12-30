@@ -81,10 +81,13 @@ Allow **40 GiB free** for the first local build. See [build options](#build-opti
 When you see `prepared`, nothing is installed. Note the printed lap name, for example `pr7347-8fb3820f`.
 Use **your** name in place of `LAP` below. `bin/testlap status` lists your laps.
 
-For each `--stay` lap, tell the tester what to do:
+Save physical boot conditions separately from what to do after the kernel is ready. For example, when
+testing a dock that must first be connected **after** an undocked boot:
 
 ```sh
-bin/testlap prompt LAP --message 'Check both displays before and after reconnecting the dock.'
+bin/testlap prompt LAP --before-boot 'Unplug the dock. Leave it unplugged until the agent confirms readiness.' \
+  --message 'Connect the dock and check both displays.' \
+  --before-return 'Unplug the dock again and keep it disconnected through normal sign-in.'
 ```
 
 Comparing builds? Put just those laps in order, with names the tester will recognize. Replace `FIRST` and
@@ -101,7 +104,8 @@ is not a hardware pass. `bin/testlap plan --clear` forgets the list without canc
 
 ### 2. Save your work and start the lap
 
-Connect the devices you want to test. Testlap records what's present now so it can tell you what's missing later.
+Follow the lap's setup **before** running this command. Testlap records which devices are present for comparison.
+`--before-boot` works for any lap. Only interactive laps take `--message` and `--before-return`.
 
 ```sh
 bin/testlap run LAP

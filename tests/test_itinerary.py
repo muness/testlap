@@ -83,6 +83,36 @@ class BootPlan(unittest.TestCase):
         self.assertIn('testlap report', self.view()['command'])
         self.assertIn('observations', self.view()['detail'])
 
+    def test_physical_setup_follows_each_restart_not_the_manual_task(self):
+        before = 'Boot undocked until ready.'
+        returning = 'Disconnect again before the normal boot.'
+        task = 'Plug in the dock.'
+        self.assertEqual(cli.main(['prompt', FIRST, '--before-boot', before, '--message', task]), 0)
+        self.assertEqual(cli.main(['prompt', FIRST, '--before-return', returning]), 0)
+        view = self.view()
+        self.assertLess(itinerary.text(view).index(before), itinerary.text(view).index('testlap run ' + FIRST))
+        pending = self.results / FIRST / 'pending.json'
+        write_json(pending, {})
+        self.assertIn(before, self.view()['detail'])
+        self.assertNotIn(task, self.view()['detail'])
+        pending.unlink()
+        self.boot.return_value = FIRST
+        self.assertIn(before, self.view()['detail'])
+        self.assertNotIn(returning, self.view()['next'])
+        self.result(FIRST)
+        write_json(self.results / FIRST / 'staying.json',
+                   {'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()})
+        self.assertEqual(self.view()['detail'], task)
+        self.assertIn(returning, self.view()['next'])
+        self.boot.return_value = None
+        self.assertEqual(cli.main(['prompt', SECOND, '--before-boot', 'Keep the lid open.']), 0)
+        self.assertIn('Keep the lid open.', self.view()['detail'])
+        self.assertNotIn(returning, self.view()['detail'])
+        with patch('sys.stderr', new=io.StringIO()):
+            self.assertEqual(cli.main(['prompt', SECOND, '--before-return', returning]), 1)
+            self.assertEqual(cli.main(['prompt', SECOND, '--before-boot', ' ']), 1)
+        self.assertEqual(self.view()['steps'][1]['boot_setup'], 'Keep the lid open.')
+
     def test_interrupted_or_cancelled_is_not_completion(self):
         self.result(FIRST, 'reset')
         self.assertIn('interrupted', self.view()['headline'])

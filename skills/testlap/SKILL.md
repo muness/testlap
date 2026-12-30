@@ -7,6 +7,26 @@ description: Lead Aurora Linux kernel trials on Apple silicon, including resumin
 
 A lap boots one kernel once, checks it and returns to the normal system.
 
+## Before every restart
+
+Never say just “reboot” or “ready to reboot”. This applies to **both** the return to the normal kernel and
+the restart into a trial. State the current run, the kernel that will actually boot, and then, in order:
+
+1. **Before restarting:** give the required physical setup. Name relevant cables, power, lid state or devices.
+   Check what you can observe yourself. If it conflicts, say what must change **before** restarting. If the
+   setup matters but is unknown, resolve it first. Don't invent a default. If unrestricted, say so.
+2. **Through boot:** say what must stay connected or disconnected, whether to sign in, and whether the Mac
+   restarts itself. For a trial, wait for `READY` from `run` before telling the tester to restart.
+3. **When to act:** name the event that ends the restriction. A login screen is not a manual handoff.
+
+Save the conditions **before** giving the run command. Use `testlap prompt LAP --before-boot '…'` for the
+setup before baseline capture and trial boot, and `--before-return '…'` for the restart out of a `--stay`
+lap. Put only the post-handoff test in `--message`. Read `boot_setup` and `return_setup` in `resume --json`.
+For comparisons, preserve the same starting setup unless that setup is the variable being tested.
+
+Example for an undocked hot-plug comparison, not a universal rule: “Control → normal kernel. Unplug the dock
+before restarting. Sign in undocked. Keep it unplugged through the next test boot until I confirm readiness.”
+
 ## After a restart
 
 Assume you're continuing the trial. On “back”, a reboot, or a resumed session, **run `testlap resume` first**.
@@ -46,8 +66,8 @@ Only request a particular session when the tester asks and the agent supports it
    a local Aurora distribution build with narrower coverage than CI. Use the printed `prNUMBER-dist-HASH` or
    `rev-dist-HASH` name. Keep the same profile and cache across comparisons. `--compiler-cache ccache` or
    `--compiler-cache sccache` uses a trusted installed wrapper only for local builds; `--jobs N` sets parallelism.
-3. Give each prepared `--stay` lap a specific task, including the starting setup and what to observe:
-   `bin/testlap prompt LAP --message 'Check both displays before and after reconnecting the dock.'`
+3. Record each lap's reboot conditions as above. Give each `--stay` lap a specific task and what to observe:
+   `bin/testlap prompt LAP --message 'Connect the dock and check both displays.'`
    For a comparison, use `testlap plan 'FIRST=Control' 'SECOND=Fix'` with the actual lap IDs.
    Read `testlap plan` before arming. Summarize the order, what each boot needs and when to restart.
    The user runs `testlap run LAP` in their own terminal, because it asks for their password, and restarts when ready.

@@ -28,6 +28,11 @@ def selection(entries, current):
     return selected
 
 
+def setup(lap):
+    path = lap / 'setup.json'
+    return read_json(path) if path.is_file() else {}
+
+
 def instruction(lap):
     note = lap / 'manual.txt'
     return note.read_text(encoding='utf-8') if note.is_file() else 'Test the change and note what happens.'
@@ -46,8 +51,10 @@ def _step(name, spec, current, state, ready):
     mode = 'Sign in · manual test' if manual else 'No login · automatic restart'
     task = instruction(lap) if manual else 'Leave the Mac alone. Unlock the disk if asked.'
     label = spec.get('label') or ' '.join(src['title'].split())
+    conditions = setup(lap)
     row = dict(id=name, label=label, current=name == current, task=task, manual=bool(manual),
                commit=src['commit'], release=data['release'], observations=[],
+               boot_setup=conditions.get('boot_setup'), return_setup=conditions.get('return_setup'),
                mode=f"{mode} · {checks} (up to {data['limit']}s)")
     result = state / 'results/result.json'
     if name == current and not (manual and ready(state)):
@@ -105,12 +112,17 @@ def snapshot(selected, current, results, ready):
         if waiting:
             headline = 'Wait for checks'
             detail = 'Do not start testing yet. This Mac may still restart automatically.'
+            if active['boot_setup']:
+                detail += ' Boot conditions: ' + active['boot_setup']
         else:
             headline = 'Ready for manual testing'
             detail = active['task']
         after = 'Next boot: your normal kernel.'
         if not waiting:
-            after += ' Restart when done.'
+            if active['return_setup']:
+                after += ' Before restarting: ' + active['return_setup']
+            else:
+                after += ' Restart when done.'
         if stopped:
             after += f" Review {stopped['id']} before continuing."
         elif upcoming:
@@ -128,6 +140,8 @@ def snapshot(selected, current, results, ready):
     elif pending:
         headline = 'Next boot: ' + pending['id']
         detail = 'Save your work. Restart only after testlap run says READY. Unlock the disk if asked.'
+        if pending['boot_setup']:
+            detail = 'Before restarting: ' + pending['boot_setup'] + ' ' + detail
         after = pending['mode'] + '. The following restart returns to your normal kernel.'
         after += f" To call it off: testlap cancel {pending['id']}."
     elif stopped and stopped['phase'] == 'cancelled':
@@ -142,6 +156,8 @@ def snapshot(selected, current, results, ready):
     elif upcoming:
         headline = f"Next test · {steps.index(upcoming) + 1} of {len(steps)}"
         detail = f"{upcoming['label']} is not armed. Run this in your terminal, then restart only after READY."
+        if upcoming['boot_setup']:
+            detail = 'Before arming: ' + upcoming['boot_setup'] + ' ' + detail
         to_arm = upcoming['id']
         command = 'testlap run ' + to_arm
         after = 'Until you arm a test, a restart boots your normal kernel.'
@@ -191,6 +207,8 @@ def text(view):
     lines.append(view['next'])
     for i, step in enumerate(view['steps'], 1):
         lines.extend(['', f"{i}. {step['label']} ({step['id']}) · {step['state']}", '   ' + step['mode']])
+        if step['phase'] == 'planned' and step['id'] != view['to_arm'] and step['boot_setup']:
+            lines.append('   Before arming: ' + step['boot_setup'])
         if not step['current'] or view['waiting']:
             lines.append('   ' + step['task'])
     return '\n'.join(lines)

@@ -167,6 +167,9 @@ What will happen:
  4. {after}
 If the screen stays dark for more than 10 minutes, hold the power button until the Mac turns off, then turn it on.
 It starts your normal system.""")
+    setup = itinerary.setup(lap).get("boot_setup")
+    if setup:
+        print(f"Before confirming and restarting: {setup}")
     require(confirm("Save your work first."), "Nothing was installed.")
     names = data["checks"]
     write_json(lap / "baseline.json", checks.baseline(names, data["machine"], Path("/")))
@@ -179,7 +182,10 @@ It starts your normal system.""")
             print(f"Could not save the handoff: {err}. After restart: testlap resume {lap.name}", file=sys.stderr)
     if selected:
         print(itinerary.text(boot_plan(selected)))
-    print(f"\nREADY. Restart when you like. Have your agent run: testlap resume\nChanged your mind? testlap cancel {lap.name}")
+    print(f"\nREADY. Next boot: {lap.name}.")
+    if setup:
+        print(f"Before restarting: {setup}")
+    print(f"After boot, have your agent run: testlap resume\nChanged your mind? testlap cancel {lap.name}")
     return 0
 
 
@@ -278,12 +284,21 @@ def prompt(args):
     manifest = lap / "bundle/lap.json"
     require(manifest.is_file(), f"{name} is not prepared yet.")
     data = read_json(manifest)
-    require(data.get("stay"), f"{name} restarts automatically. Only --stay laps have a manual step.")
-    if args.message is not None:
-        message = args.message.strip()
-        require(message and message.isprintable(), "Write the manual check on one line.")
+    changes = {key: value.strip() for key, value in (
+        ("boot_setup", args.before_boot), ("return_setup", args.before_return)) if value is not None}
+    message = args.message.strip() if args.message is not None else None
+    if message is not None or "return_setup" in changes or not changes:
+        require(data.get("stay"), f"{name} restarts automatically. Only --stay laps have a manual step.")
+    for text in (message, *changes.values()):
+        if text is not None:
+            require(text and text.isprintable(), "Write each instruction on one line.")
+    if changes:
+        write_json(lap / "setup.json", itinerary.setup(lap) | changes)
+        print(f"Saved boot conditions for {name}.")
+    if message is not None:
         (lap / "manual.txt").write_text(message, encoding="utf-8")
         print(f"Manual check for {name}: {message}")
+    if changes or message is not None:
         return 0
     require(name == current, f"{name} is not running. See: testlap status")
     require(manual_ready(RESULTS / name), "Not ready yet. The Mac may restart automatically. Check testlap status.")
@@ -387,8 +402,10 @@ def main(argv=None):
     p.add_argument("entries", metavar="LAP[=LABEL]", nargs="*", help="prepared laps in test order, with optional names")
     p.add_argument("--show", action="store_true", help="open the desktop boot plan")
     p.add_argument("--clear", action="store_true", help="forget the plan without cancelling a boot")
-    p = command("prompt", prompt, "Show the current manual check again or set one for a prepared interactive lap")
+    p = command("prompt", prompt, "Set reboot conditions or show the current manual check")
     p.add_argument("lap", nargs="?")
+    p.add_argument("--before-boot", help="physical setup before arming and through the trial boot")
+    p.add_argument("--before-return", help="setup before restarting from a --stay trial to the normal kernel")
     p.add_argument("--message", help="what to do when this lap is ready, on one line")
 
     args = parser.parse_args(argv)

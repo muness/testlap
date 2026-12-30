@@ -69,6 +69,8 @@ def show(snapshot) -> bool:
             if step["id"] != name:
                 fields.append(step["id"])
             body.append(label("  ·  ".join(filter(None, fields)), 0.94))
+            if step["phase"] == "planned" and step["id"] != plan["to_arm"] and step["boot_setup"]:
+                body.append(label("Before arming: " + step["boot_setup"]))
             if step["task"] and (not step["current"] or plan["waiting"]):
                 body.append(label(step["task"]))
         scroll.set_child(body)
