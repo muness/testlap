@@ -90,10 +90,30 @@ def _step(name, spec, current, state, ready):
     return dict(row, state='Not armed', phase='planned')
 
 
+def live_queue(current, results):
+    """Old installation records do not prove that any kernel is queued."""
+    owner = current or next((p.parent.name for p in results.glob('*/pending.json')), None)
+    if owner:
+        record = results / owner / 'queue.json'
+        if record.is_file():
+            return read_json(record)
+    return None
+
+
 def snapshot(selected, current, results, ready):
     steps = [_step(name, spec, current, results / name, ready) for name, spec in selected.items()]
     active = next((s for s in steps if s['current']), None)
     pending = next((s for s in steps if s['phase'] == 'pending'), None)
+    batch = live_queue(current, results)
+    advance = None
+    successor = None
+    if batch:
+        tail = batch['order'][batch['index'] + 1:]
+        for step in steps:
+            if step['id'] in tail and step['phase'] == 'planned':
+                step.update(phase='queued', state='Queued')
+            if step['id'] == batch['next']:
+                successor = step
     upcoming = next((s for s in steps if s['phase'] == 'planned'), None)
     stopped = next((s for s in steps if s['phase'] in ('interrupted', 'cancelled')), None)
     other = next((p.parent.name for p in results.glob('*/pending.json') if p.parent.name not in selected), None)
@@ -117,18 +137,36 @@ def snapshot(selected, current, results, ready):
         else:
             headline = 'Ready for manual testing'
             detail = active['task']
-        after = 'Next boot: your normal kernel.'
-        if not waiting:
-            if active['return_setup']:
-                after += ' Before restarting: ' + active['return_setup']
+        if other:
+            after = f"Pending boot outside the plan: {other}. Check testlap status before restarting."
+        elif pending:
+            after = f"Next boot: {pending['id']}. " + (pending['boot_setup'] or pending['mode'])
+        elif batch and batch['next']:
+            if waiting:
+                after = ('After checks: wait for the manual test.' if active['manual'] else
+                         f"After completed checks: automatic restart into {batch['next']}.")
+            elif successor and successor['phase'] == 'queued':
+                advance = successor['id']
+                command = 'testlap next ' + advance
+                after = (f"After the physical test, advance directly to {advance}. "
+                         "Until then a restart returns to the normal kernel.")
+                if successor['boot_setup']:
+                    after += ' Before advancing: ' + successor['boot_setup']
             else:
-                after += ' Restart when done.'
-        if stopped:
-            after += f" Review {stopped['id']} before continuing."
-        elif upcoming:
-            after += f" From there, arm {upcoming['id']} and wait for READY before restarting again."
+                after = 'Queue and plan disagree. Check testlap status before restarting.'
         else:
-            after += ' No further test is scheduled.'
+            after = 'Next boot: your normal kernel.'
+            if not waiting:
+                if active['return_setup']:
+                    after += ' Before restarting: ' + active['return_setup']
+                else:
+                    after += ' Restart when done.'
+            if stopped:
+                after += f" Review {stopped['id']} before continuing."
+            elif upcoming:
+                after += f" The agent can stage {upcoming['id']} from there."
+            else:
+                after += ' No further test is scheduled.'
     elif current:
         headline = 'Another lap is running'
         detail = f'{current} is not in this plan. Check testlap status before doing anything.'
@@ -142,7 +180,11 @@ def snapshot(selected, current, results, ready):
         detail = 'Save your work. Restart only after testlap run says READY. Unlock the disk if asked.'
         if pending['boot_setup']:
             detail = 'Before restarting: ' + pending['boot_setup'] + ' ' + detail
-        after = pending['mode'] + '. The following restart returns to your normal kernel.'
+        after = pending['mode'] + '.'
+        if batch and batch['next']:
+            after += f" Then: {batch['next']} " + ('after the manual check.' if pending['manual'] else 'automatically.')
+        else:
+            after += ' The following restart returns to your normal kernel.'
         after += f" To call it off: testlap cancel {pending['id']}."
     elif stopped and stopped['phase'] == 'cancelled':
         headline = 'Trial cancelled · ' + stopped['id']
@@ -155,7 +197,7 @@ def snapshot(selected, current, results, ready):
         command = 'testlap report ' + stopped['id'] if (results / stopped['id'] / 'results/result.json').exists() else 'testlap status'
     elif upcoming:
         headline = f"Next test · {steps.index(upcoming) + 1} of {len(steps)}"
-        detail = f"{upcoming['label']} is not armed. Run this in your terminal, then restart only after READY."
+        detail = f"{upcoming['label']} is not armed. Stage the remaining plan together. Restart only after READY."
         if upcoming['boot_setup']:
             detail = 'Before arming: ' + upcoming['boot_setup'] + ' ' + detail
         to_arm = upcoming['id']
@@ -167,7 +209,8 @@ def snapshot(selected, current, results, ready):
         after = 'No further test is scheduled.'
         command = 'testlap report ' + steps[-1]['id']
     return dict(headline=headline, detail=detail, next=after, command=command, waiting=waiting, steps=steps,
-                to_arm=to_arm, running=current, position=position, current_line=running, kernel=os.uname().release)
+                to_arm=to_arm, advance=advance, running=current, position=position, current_line=running,
+                kernel=os.uname().release)
 
 
 def review(view):
@@ -177,11 +220,13 @@ def review(view):
     if view['running']:
         if not any(s['current'] for s in view['steps']):
             return 'Stop: the running trial is outside this selection. Identify it with testlap status.'
-        return ('Inspect the running kernel, checks, device state and logs. Compare with prior observations. '
-                'Ask only for the next outstanding physical action or observation; do not repeat recorded work.')
+        if any(s['phase'] == 'pending' for s in view['steps']):
+            return 'Next trial pending. Confirm READY and the physical setup before the tester restarts.'
+        return ('Inspect the kernel, checks and devices. Ask only for missing physical observations. '
+                'Record them before advancing an approved queue; never advance on readiness alone.')
     if view['to_arm']:
         return ('Review prior results and observations first. Check the next kernel and setup. '
-                'If appropriate, give the tester the run command; only they arm and restart.')
+                'For an approved run, invoke Testlap here. The tester authorizes it and restarts after READY.')
     if any(s['phase'] in ('cancelled', 'interrupted', 'pending') for s in view['steps']) or not view['command']:
         return 'Resolve the boot state before continuing. Do not arm or restart.'
     return 'Compare checks, logs and observations. Report gaps separately. Never publish without approval.'
@@ -202,9 +247,9 @@ def handoff(view):
 
 def text(view):
     lines = [view['current_line'], f"Kernel: {view['kernel']}", view['headline'], view['detail']]
+    lines.append(view['next'])
     if view['command']:
         lines.append(view['command'])
-    lines.append(view['next'])
     for i, step in enumerate(view['steps'], 1):
         lines.extend(['', f"{i}. {step['label']} ({step['id']}) · {step['state']}", '   ' + step['mode']])
         if step['phase'] == 'planned' and step['id'] != view['to_arm'] and step['boot_setup']:

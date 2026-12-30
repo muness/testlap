@@ -4,8 +4,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
+import time
 
 from . import bundle, checks, itinerary, machine, report, source
 from .common import Refuse, lap_dir, read_json, require, sha256, state_dir, write_json
@@ -16,17 +18,21 @@ REPO = "aurora-silicon/linux"
 RESULTS = Path("/var/lib/testlap")
 
 
-def confirm(question):
-    if not sys.stdin.isatty():
-        raise Refuse("This needs your answer, so run it in a terminal.")
-    return input(question + " Type yes to go on: ").strip().lower() == "yes"
-
-
-def as_root(*args):
-    """Run the root part. sudo asks for the password in this terminal."""
-    done = subprocess.run(["sudo", "--", sys.executable, "-I", str(ROOT_TOOL), *map(str, args)])
-    if done.returncode:
-        raise Refuse("The root part stopped, for the reason above.")
+def as_root(reason, *args):
+    """One authorization for the whole operation; never ask for credentials on an agent's stdin."""
+    command = ["/usr/bin/python3", "-I", str(ROOT_TOOL), *map(str, args)]
+    desktop = os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")
+    if desktop and shutil.which("pkexec"):
+        if shutil.which("omarchy-shell"):
+            subprocess.run(["omarchy-shell", "-q", "omarchy.polkit", "expect", " ".join(command), reason],
+                           stdin=subprocess.DEVNULL, check=True)
+        argv = ["pkexec", "--disable-internal-agent", *command]
+    else:
+        require(shutil.which("sudo"), "No system authorization available. Nothing was installed.")
+        argv = ["sudo", "-n", "--", *command]
+    sys.stdout.flush()
+    done = subprocess.run(argv, stdin=subprocess.DEVNULL)
+    require(done.returncode == 0, "Authorization or staging stopped. Check testlap status before restarting.")
 
 
 def laps():
@@ -106,7 +112,7 @@ def prepare(args):
                 f"{lap.name} already names another source. Its files were not changed.")
     elif not args.approve:
         print("\nThe kernel has full control of this Mac during the lap. Building locally also runs its scripts as you.")
-        require(confirm("Allow exactly this commit?"), "Not approved; nothing was done.")
+        raise Refuse(f"Review this commit first. To approve it, repeat with --approve {commit}")
     require(not (lap / "bundle/lap.json").is_file(), f"{lap.name} is already prepared. See: testlap status")
     record = lap / "build/build.json"
     cached = read_json(record) if record.is_file() else None
@@ -140,52 +146,82 @@ def prepare(args):
 
 
 def run(args):
+    """Stage the selected, unrun suffix in one privileged operation. Never infer a queue from build dates."""
+    require(not running_lap(), "Already in a trial. See testlap resume before changing the next boot.")
     selected = itinerary.load()
-    require(not selected or args.lap, "Name the lap to arm. See: testlap plan")
-    lap = pick(args.lap, ready=True)
-    if selected:
-        require(lap.name in selected, "That lap is outside the boot plan. Replace it or use testlap plan --clear.")
-        require(not running_lap(), "Restart into your normal kernel before arming another lap.")
-        view = boot_plan(selected)
-        print(itinerary.text(view))
-        require(view["to_arm"] == lap.name,
-                "That is not the next planned test. Review testlap plan or use testlap plan --clear.")
-    manifest = lap / "bundle/lap.json"
-    data = read_json(manifest)
-    digest = sha256(manifest)
-    src = data["source"]
-    print(f"{lap.name}: {src['title']}\ncommit {src['commit']}\nkernel {data['release']}\nfiles  {digest}")
-    after = ("It restarts into your normal system by itself." if not data.get("stay") else
-             "Sign in and return to your agent, or check testlap status for manual readiness.\n"
-             "    Until then the Mac may restart automatically. Restart normally when done. No other lap will start.")
-    print(f"""
-What will happen:
- 1. You type your password and Testlap installs the test kernel next to your normal one.
- 2. You restart. This Mac starts the test kernel, once.
- 3. It checks itself for up to {data['limit']} seconds after startup. If asked for your disk password,
-    type it as usual, or it gives up after about 3 minutes.
- 4. {after}
-If the screen stays dark for more than 10 minutes, hold the power button until the Mac turns off, then turn it on.
-It starts your normal system.""")
-    setup = itinerary.setup(lap).get("boot_setup")
-    if setup:
-        print(f"Before confirming and restarting: {setup}")
-    require(confirm("Save your work first."), "Nothing was installed.")
-    names = data["checks"]
-    write_json(lap / "baseline.json", checks.baseline(names, data["machine"], Path("/")))
-    as_root("install", lap.name, "--bundle", manifest.parent, "--manifest", digest)
-    as_root("arm", lap.name, "--baseline", lap / "baseline.json")
+    planned = bool(selected)
     if not selected:
+        require(args.lap, "Name a prepared lap or select an ordered plan first.")
+        selected = itinerary.selection([args.lap], None)
+    view = boot_plan(selected)
+    print(itinerary.text(view))
+    pending = next((s for s in view["steps"] if s["phase"] == "pending"), None)
+    if pending and args.lap in (None, pending["id"]):
+        print("A restart is already pending. Nothing changed.")
+        return 0
+    first = view["to_arm"]
+    require(first and args.lap in (None, first), "Not the next planned run. Check testlap resume.")
+    steps = [s for s in view["steps"] if s["phase"] == "planned"]
+    items = []
+    facts = {}
+    for step in steps:
+        lap = lap_dir(step["id"])
+        manifest = lap / "bundle/lap.json"
+        digest = sha256(manifest)
+        data = read_json(manifest)
+        require(data["source"]["commit"] == step["commit"], "Build changed. Review the plan again.")
+        print(f"{lap.name}: {step['commit']} · {step['release']}\nManifest: {digest}")
+        baseline = lap / "baseline.json"
+        missing = [name for name in data["checks"] if name not in facts]
+        if missing:
+            facts.update(checks.baseline(missing, data["machine"], Path("/")))
+        write_json(baseline, {k: facts[k] for k in data["checks"] if k in facts})
+        items.extend(("--item", lap.name, manifest.parent, digest, baseline))
+    order = " → ".join(s["id"] for s in steps)
+    print(f"Install: {order}. Arm only {first}. Automatic trials restart themselves. Interactive trials wait for you.")
+    as_root(f"Testlap: install {order} and arm {first} for one boot. No restart now.", "queue", first, *items)
+    if not planned:
         try:
-            write_json(state_dir() / "last-run.json", {lap.name: {"commit": data["source"]["commit"]}})
+            write_json(state_dir() / "last-run.json", selected)
         except OSError as err:
-            print(f"Could not save the handoff: {err}. After restart: testlap resume {lap.name}", file=sys.stderr)
-    if selected:
-        print(itinerary.text(boot_plan(selected)))
-    print(f"\nREADY. Next boot: {lap.name}.")
-    if setup:
-        print(f"Before restarting: {setup}")
-    print(f"After boot, have your agent run: testlap resume\nChanged your mind? testlap cancel {lap.name}")
+            print(f"Could not save the handoff: {err}. After restart: testlap resume {first}", file=sys.stderr)
+    print(f"READY. Next boot: {first}.")
+    if steps[0]["boot_setup"]:
+        print(f"Before restarting: {steps[0]['boot_setup']}")
+    print(f"Unlock the disk promptly if asked. To cancel before restarting: testlap cancel {first}")
+    return 0
+
+
+def advance(args):
+    """Only acknowledge a preauthorized successor, never supply a new kernel or reboot."""
+    current = running_lap()
+    require(current, "No trial is running. See testlap resume.")
+    view = boot_plan(itinerary.load() or {current: {}})
+    require(view["advance"] == args.lap, "No matching successor ready. Check testlap resume.")
+    request = f"{Path('/proc/sys/kernel/random/boot_id').read_text().strip()} {args.lap}\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(60)
+            # The watchdog publishes readiness just before the lap service opens its listener.
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    client.connect(str(RESULTS / current / "next.sock"))
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
+            client.sendall(request.encode("ascii"))
+            with client.makefile("rb") as reply:
+                answer = reply.readline(4096)
+    except OSError as err:
+        raise Refuse(f"Could not confirm the next boot: {err}. Check testlap resume before restarting.") from err
+    if answer != b"READY\n":
+        reason = answer.decode("utf-8", "replace").strip() or "No confirmation from the queue."
+        raise Refuse(f"{reason} Check testlap resume before restarting.")
+    print(f"READY. Next boot: {args.lap}.")
+    print(boot_plan(itinerary.load())["next"])
     return 0
 
 
@@ -256,6 +292,9 @@ def resume(args):
 
 def plan(args):
     current = running_lap()
+    if args.clear or args.entries:
+        require(not itinerary.live_queue(current, RESULTS),
+                "A batch is active. Finish it or cancel the pending boot before changing the plan.")
     if args.clear:
         require(not args.entries and not args.show, "Use --clear on its own.")
         itinerary.path().unlink(missing_ok=True)
@@ -344,7 +383,7 @@ def status(args):
 def root_action(name, done):
     def action(args):
         lap = pick(args.lap, ready=True)
-        as_root(name, lap.name)
+        as_root(f"Testlap: {name} {lap.name}", name, lap.name)
         print(done.format(lap.name))
         return 0
     return action
@@ -373,7 +412,7 @@ def main(argv=None):
     rev.add_argument("revision", metavar="REV", help="commit, branch or tag; uncommitted changes are ignored")
     rev.add_argument("--source", default=".", help="local kernel checkout (default: current directory)")
     for p in (pr, rev):
-        p.add_argument("--approve", metavar="COMMIT", help="the full commit you approve, instead of being asked")
+        p.add_argument("--approve", metavar="COMMIT", help="full commit approved for this build")
         p.add_argument("--jobs", type=int)
         p.add_argument("--fast", action="store_true",
                        help="build locally with Aurora's distribution config instead of the broader CI config")
@@ -382,8 +421,10 @@ def main(argv=None):
                             "Switching caches triggers a rebuild on the next local compile")
         p.add_argument("--limit", type=int, default=300, metavar="SECONDS", help="longest time the checks may take")
         p.add_argument("--stay", action="store_true", help="stay on the test kernel after checks until you restart")
+    p = command("next", advance, "Finish an interactive check and arm its already approved successor")
+    p.add_argument("lap", help="expected next lap ID")
     for name, action, text in (
-            ("run", run, "Install a prepared lap; it starts at your next restart"),
+            ("run", run, "Stage the remaining planned laps together, or one named lap without a plan"),
             ("cancel", root_action("cancel", "{0} is cancelled. The next start is your normal system.\n"
                                              "To use it again later, first: testlap remove {0}"),
              "Call off a lap that has not started"),
@@ -414,7 +455,7 @@ def main(argv=None):
         return 1
     try:
         return args.action(args)
-    except Refuse as why:
+    except (Refuse, OSError, subprocess.CalledProcessError) as why:
         print(f"testlap: {why}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

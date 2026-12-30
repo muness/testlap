@@ -11,8 +11,12 @@ nothing here runs. testlap-root uses put_back() and the marker functions too, fr
 import argparse
 from datetime import datetime, timezone
 import fcntl
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import os
 from pathlib import Path
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -20,7 +24,9 @@ import traceback
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from testlap.common import read_json, write_json  # noqa: E402
+from testlap.common import Refuse, read_json, write_json  # noqa: E402
+
+QUEUE_VERSION = 1
 
 STARTUP = 60        # seconds from the kernel's start that do not count towards the lap's limit
 SAVING = 20         # seconds before the alarm by which the checks have to be done
@@ -44,6 +50,7 @@ class Lap:
         self.result = self.state / "results/result.json"
         self.request = self.state / "stay-request.json"
         self.staying = self.state / "staying.json"     # only the alarm can confirm it has stopped the watchdog
+        self.socket = self.state / "next.sock"
 
     def manifest(self):
         return read_json(self.lib / "lap.json")
@@ -170,7 +177,7 @@ def put_back(lap, called_off=False):
         returned = lap.state / ("called-off.json" if called_off else "returned.json")
         os.replace(lap.pending, returned)
         sync_dir(lap.state)
-        if not called_off and lap.is_running() and lap.manifest().get("stay") is True and read_marker(esp) == before:
+        if not called_off and lap.is_running() and read_marker(esp) == before:
             save(returned, {**note, "restored_boot_id": lap.boot_id()})
 
 
@@ -227,21 +234,19 @@ def restart(lap, first=lambda: None):
     lap.call("systemctl", "start", "reboot.target", "--job-mode=replace-irreversibly", "--no-block")
 
 
-# --- Interactive handoff ---
+# --- Handoff ---
 
-def ready_to_stay(lap, data, ticket=None):
-    """A prior start, a partial return, or results alone can never cancel the alarm."""
-    if data.get("stay") is not True or (ticket and not ticket.exists()):
-        return False
+def completed(lap, data):
+    """Only findings from this boot, after a successful return, allow either kind of handoff."""
     try:
         boot = lap.boot_id()
-        if not boot or (ticket and read_json(ticket)["boot_id"] != boot):
+        if not boot or not lap.is_running():
             return False
         reached = read_json(lap.reached)
         result = read_json(lap.result)
         return (not lap.pending.exists() and read_json(lap.state / "returned.json")["restored_boot_id"] == boot
                 and reached["boot_id"] == boot and reached["release"] == lap.release() == data["release"]
-                and result["id"] == lap.id and result["commit"] == data["source"]["commit"]
+                and result["reached_linux"] is True and result["id"] == lap.id and result["commit"] == data["source"]["commit"]
                 and result["identity"] == "ok" and result["release"] == data["release"]
                 and result["finished"] is not None and result["ended_by"] == "checks"
                 and bool(result["checks"]) and [c["name"] for c in result["checks"]] == data["checks"]
@@ -253,17 +258,31 @@ def ready_to_stay(lap, data, ticket=None):
         return False
 
 
-def request_stay(lap, data):
-    """If the alarm is absent or dies while disarming, the lap itself still restarts the Mac."""
-    end = alarm_time(data["limit"])
-    if not ready_to_stay(lap, data) or time.monotonic() >= end:
+def ready_to_stay(lap, data, ticket=None):
+    if data.get("stay") is not True or (ticket and not ticket.exists()):
         return False
+    try:
+        return (not ticket or read_json(ticket)["boot_id"] == lap.boot_id()) and completed(lap, data)
+    except (OSError, ValueError, KeyError, TypeError) as problem:
+        print(f"Cannot confirm the handoff: {problem}")
+        return False
+
+
+def marker_restored(lap):
     from testlap import machine
     note = read_json(lap.state / "returned.json")
     esp = machine.mounted(lap.root, note["esp"])
     before = None if note["marker"] is None else bytes.fromhex(note["marker"])
     if esp is None or read_marker(esp) != before:
         print("The normal boot marker is no longer in place.")
+        return False
+    return True
+
+
+def request_stay(lap, data):
+    """If the alarm is absent or dies while disarming, the lap itself still restarts the Mac."""
+    end = alarm_time(data["limit"])
+    if not ready_to_stay(lap, data) or time.monotonic() >= end or not marker_restored(lap):
         return False
     write_json(lap.request, {"boot_id": lap.boot_id()})
     # Cancellation and confirmation compete for the same rename source. A late alarm cannot publish
@@ -274,6 +293,76 @@ def request_stay(lap, data):
     finally:
         lap.request.unlink(missing_ok=True)
     return ready_to_stay(lap, data, lap.staying)
+
+
+def successor(lap):
+    path = lap.state / "queue.json"
+    if path.exists():
+        queue = read_json(path)
+        if queue["next"] is not None:
+            return queue
+
+
+def advance(lap):
+    """The installed helper rechecks the approved pair, return and marker under its lock."""
+    loader = SourceFileLoader("testlap_queue_root", str(lap.lib / "testlap-root"))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    try:
+        module.advance(lap.root, lap.id)
+    except module.Refuse as problem:
+        raise Refuse(str(problem)) from None
+
+
+def next_request(client, uid, expected):
+    """One fixed line, with a deadline for the whole request, not for each byte."""
+    credentials = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+    if struct.unpack("iII", credentials)[1] != uid:
+        raise Refuse("Only the user who started this batch can continue it.")
+    end = time.monotonic() + 2
+    line = b""
+    while len(line) < len(expected):
+        left = end - time.monotonic()
+        if left <= 0:
+            raise Refuse("The request timed out.")
+        client.settimeout(left)
+        chunk = client.recv(len(expected) + 1 - len(line))
+        line += chunk
+        if not chunk or not expected.startswith(line):
+            raise Refuse("The request does not match this boot and the next approved lap.")
+
+
+def wait_for_next(lap, data):
+    queue = successor(lap)
+    if not queue:
+        return
+    expected = f"{lap.boot_id()} {queue['next']}\n".encode("ascii")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(str(lap.socket))
+        try:
+            os.chown(lap.socket, -1, lap.state.stat().st_gid)
+            lap.socket.chmod(0o660)
+            server.listen()
+            while True:
+                client, _ = server.accept()
+                with client:
+                    client.settimeout(2)
+                    try:
+                        next_request(client, queue["uid"], expected)
+                        if successor(lap) != queue or not ready_to_stay(lap, data, lap.staying) or not marker_restored(lap):
+                            raise Refuse("The queue or this boot's handoff changed.")
+                        advance(lap)
+                    except (Refuse, OSError, ValueError, KeyError, TypeError) as problem:
+                        try:
+                            client.sendall(f"Cannot continue: {problem}\n".encode())
+                        except OSError:
+                            pass    # the client left
+                    else:
+                        # Even if the client disappears before the reply, never arm twice.
+                        client.sendall(b"READY\n")
+                        return
+        finally:
+            lap.socket.unlink(missing_ok=True)
 
 
 # --- The three commands ---
@@ -289,7 +378,7 @@ def do_return(lap):
         boot = read_json(lap.reached)["boot_id"]
         if lap.staying.exists() and boot and lap.boot_id() != boot and read_json(lap.staying)["boot_id"] == boot:
             # Try once, including the manual session if the journal persisted across the restart.
-            delete(lap.staying)
+            delete(lap.socket, lap.staying)
             save_kernel_log(lap, boot)
         elif open_result(lap)["finished"] is None and not lap.result.with_name("kernel.log").exists():
             save_kernel_log(lap, boot)
@@ -366,10 +455,22 @@ def do_lap(lap):
     try:
         data = lap.manifest()
         run_checks(lap, data)
-        if request_stay(lap, data):
-            return
+        staying = request_stay(lap, data)
+        if data.get("stay") is not True and successor(lap):
+            if completed(lap, data) and marker_restored(lap) and time.monotonic() < alarm_time(data["limit"]):
+                advance(lap)
+            else:
+                print("This lap did not complete safely. The batch stops here.")
     except BaseException:
         traceback.print_exc()
+    else:
+        if staying:
+            # The watchdog has handed over. A failed listener must never restart the tester's desktop.
+            try:
+                wait_for_next(lap, data)
+            except (OSError, ValueError, KeyError, TypeError) as problem:
+                print(f"Cannot listen for testlap next: {problem}")
+            return
     restart(lap)
 
 

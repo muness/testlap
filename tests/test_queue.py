@@ -1,0 +1,203 @@
+"""Exercise the unprivileged entry point and the real installers against a fake Mac."""
+import contextlib
+import io
+import os
+from pathlib import Path
+import socket
+from concurrent.futures import ThreadPoolExecutor
+import time
+from unittest import mock, TestCase
+
+from testlap import cli, common, checks
+from tests import test_root as fake
+from tests.test_root import ARMED, BOOT, LAP, NORMAL, RELEASE, RootTest
+
+SECOND = 'rev-23456789'
+THIRD = 'rev-3456789a'
+
+
+class Queue(RootTest):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.dict(os.environ, XDG_DATA_HOME=str(self.top)))
+        (self.top / 'testlap').mkdir()
+        self.lap_dir.parent.rename(self.top / 'testlap/laps')
+        self.lap_dir = common.lap_dir(LAP)
+        self.states = self.root / 'var/lib/testlap'
+        self.enterContext(mock.patch.object(cli, 'RESULTS', self.states))
+        self.enterContext(mock.patch.object(cli, 'running_lap', return_value=None))
+        self.enterContext(mock.patch.object(time, 'monotonic', return_value=90.0))
+        self.enterContext(mock.patch.object(checks, 'run_all', return_value=[{'name': 'health', 'status': 'pass'}]))
+        self.enterContext(mock.patch.object(checks, 'baseline', return_value={'health': {'normal': NORMAL}}))
+        self.enterContext(mock.patch.object(BOOT, 'restart'))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.errors = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        self.enterContext(mock.patch('builtins.input', side_effect=AssertionError('unexpected terminal question')))
+        self.actions = []
+        self.enterContext(mock.patch.object(cli, 'as_root', side_effect=self.authorize))
+        self.add(SECOND)
+        self.assertEqual(cli.main(['plan', LAP, SECOND]), 0)
+
+    def authorize(self, reason, *args):
+        self.actions.append(args)
+        code, words = self.tool(*args)
+        if code:
+            raise common.Refuse(words)
+
+    @contextlib.contextmanager
+    def member(self, name):
+        with mock.patch.multiple(fake, LAP=name, RELEASE=RELEASE if name == LAP else '7.4.0-testlap-' + name,
+                                 COMMIT=name[-8:] + '0' * 32):
+            yield
+
+    def add(self, name):
+        with self.member(name), mock.patch.object(self, 'lap_dir', common.lap_dir(name)):
+            self.prepare()
+
+    def enter(self, name):
+        with self.member(name):
+            self.assertTrue(self.start(), name)
+            self.boot('return')
+            self.assert_put_back(None)
+        cli.running_lap.return_value = name
+
+    def test_three_boot_order_one_authorization_no_intermediate_normal_boot(self):
+        self.add(THIRD)
+        self.assertEqual(cli.main(['plan', LAP, SECOND, THIRD]), 0)
+        self.assertEqual(cli.main(['run']), 0, self.errors.getvalue())
+        self.assertEqual(cli.main(['run', LAP]), 0, self.errors.getvalue())
+        self.assertEqual(len(self.actions), 1)
+        self.assertEqual(self.marker(), ARMED)
+        for i, name in enumerate((LAP, SECOND, THIRD)):
+            self.enter(name)
+            state = self.states / name
+            self.assertEqual(common.read_json(state / 'baseline.json')['health']['normal'], NORMAL)
+            with self.member(name):
+                self.boot('lap')
+                self.assertEqual(self.result()['identity'], 'ok')
+            self.assertEqual(self.marker(), ARMED if i < 2 else None)
+        self.assertFalse(self.start())
+        self.assertEqual(self.starts, 4)
+        self.assertEqual(BOOT.restart.call_count, 3)
+
+    def test_agent_can_advance_manual_boot_once_without_another_authorization(self):
+        path = self.lap_dir / 'bundle/lap.json'
+        common.write_json(path, {**common.read_json(path), 'stay': True})
+        self.assertEqual(cli.main(['run']), 0, self.errors.getvalue())
+        self.assertTrue(self.start())
+        # Give the fake kernel the boot ID that the actual `next` client will send.
+        boot = 'proc/sys/kernel/random/boot_id'
+        self.mac.put(boot, Path('/' + boot).read_text())
+        self.mac.put('dev/watchdog', '')
+        cli.running_lap.return_value = LAP
+        self.boot('return')
+        self.assert_put_back(None)
+        self.assertEqual(cli.main(['next', SECOND]), 1)
+        accept = socket.socket.accept
+        replies = []
+
+        def connect(server):
+            self.assertFalse(replies, self.errors.getvalue())
+            self.assertIsNone(self.marker())
+            server.settimeout(2)
+            replies.append(pool.submit(cli.main, ['next', SECOND]))
+            return accept(server)
+
+        with (ThreadPoolExecutor(1) as pool, mock.patch.object(socket.socket, 'accept', connect),
+              mock.patch.object(BOOT.fcntl, 'ioctl'), mock.patch.object(BOOT, 'time') as clock):
+            clock.monotonic.return_value = 90
+            clock.sleep.side_effect = lambda seconds: self.boot('alarm')
+            self.boot('lap')
+        self.assertEqual([r.result() for r in replies], [0], self.errors.getvalue())
+        self.assertEqual(self.marker(), ARMED)
+        BOOT.restart.assert_not_called()
+        self.assertEqual(cli.main(['next', SECOND]), 1)
+        self.assertEqual(len(self.actions), 1)
+        self.enter(SECOND)
+
+    def test_stale_queue_record_cannot_substitute_another_batch(self):
+        self.assertEqual(cli.main(['run']), 0, self.errors.getvalue())
+        self.enter(LAP)
+        record = self.states / SECOND / 'queue.json'
+        common.write_json(record, {**common.read_json(record), 'batch': 'not-this-batch'})
+        self.boot('lap')
+        self.assert_put_back(None)
+        self.assertFalse(self.start())
+
+    def test_failed_staging_never_arms_first(self):
+        (common.lap_dir(SECOND) / 'bundle/Image').write_bytes(b'changed')
+        self.assertEqual(cli.main(['run']), 1)
+        self.assertIsNone(self.marker())
+        self.assertFalse(list(self.states.glob('*/pending.json')))
+
+    def test_wrong_first_is_rejected_before_authorization(self):
+        self.assertEqual(cli.main(['run', SECOND]), 1)
+        self.assertFalse(self.actions)
+        self.assertIsNone(self.marker())
+
+    def test_unbootable_first_aborts_remaining_laps(self):
+        self.assertEqual(cli.main(['run']), 0, self.errors.getvalue())
+        self.assertFalse(self.start(stuck=True))
+        self.boot('return')
+        self.boot('lap')
+        self.assert_put_back(None)
+        self.assertFalse(self.result()['reached_linux'])
+        self.assertFalse(self.start())
+
+    def test_broken_check_does_not_arm_successor(self):
+        self.assertEqual(cli.main(['run']), 0, self.errors.getvalue())
+        self.enter(LAP)
+        checks.run_all.side_effect = RuntimeError('check failed')
+        self.boot('lap')
+        self.assertEqual(self.result()['ended_by'], 'error')
+        self.assert_put_back(None)
+        self.assertFalse(self.start())
+
+    def test_damaged_successor_leaves_normal_marker(self):
+        self.assertEqual(cli.main(['run']), 0, self.errors.getvalue())
+        self.enter(LAP)
+        (self.root / f'boot/testlap-{SECOND}.efi').write_bytes(b'corrupt')
+        self.boot('lap')
+        self.assert_put_back(None)
+        self.assertFalse(self.start())
+
+    def test_changed_marker_is_not_overwritten(self):
+        self.assertEqual(cli.main(['run']), 0, self.errors.getvalue())
+        self.enter(LAP)
+        self.set_marker(b'foreign')
+        self.boot('lap')
+        self.assert_put_back(b'foreign')
+
+    def test_cancel_stops_the_queue(self):
+        self.assertEqual(cli.main(['run']), 0, self.errors.getvalue())
+        self.assertEqual(cli.main(['cancel', LAP]), 0)
+        self.assert_put_back(None)
+        self.assertFalse(self.start())
+        self.assertFalse(list(self.states.glob('*/pending.json')))
+
+    def test_single_prepared_lap_without_new_queue_helper(self):
+        self.assertEqual(cli.main(['plan', '--clear']), 0)
+        path = self.lap_dir / 'bundle/lap.json'
+        data = common.read_json(path)
+        del data['files']['testlap-root']
+        (path.parent / 'testlap-root').unlink()
+        common.write_json(path, data)
+        self.assertEqual(cli.main(['run', LAP]), 0, self.errors.getvalue())
+        self.assertEqual(len(self.actions), 1)
+        self.enter(LAP)
+        self.boot('lap')
+        self.assert_put_back(None)
+
+
+class AgentAuthorization(TestCase):
+    def test_noninteractive_desktop_denial_does_not_retry_or_ask_for_a_password(self):
+        with (mock.patch.dict(os.environ, WAYLAND_DISPLAY='test'),
+              mock.patch.object(cli.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name),
+              mock.patch.object(cli.subprocess, 'run') as invoke):
+            invoke.return_value.returncode = 126
+            with self.assertRaises(common.Refuse):
+                cli.as_root('Testlap: cancel approved trial', 'cancel', LAP)
+            commands = [call.args[0] for call in invoke.call_args_list]
+            self.assertEqual([c[0] for c in commands], ['omarchy-shell', 'pkexec'])
+            self.assertEqual(commands[0][-2], ' '.join(commands[1][2:]))
+            self.assertTrue(all(c.kwargs['stdin'] == cli.subprocess.DEVNULL for c in invoke.call_args_list))

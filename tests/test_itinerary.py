@@ -42,6 +42,26 @@ class BootPlan(unittest.TestCase):
                         checks=[dict(name='health', status='pass', title='General health')]))
         write_json(self.results / name / 'returned.json', {})
 
+    def test_queued_successor_needs_current_handoff_before_agent_can_advance(self):
+        pending = self.results / FIRST / 'pending.json'
+        write_json(pending, {})
+        write_json(self.results / FIRST / 'queue.json', dict(order=[FIRST, SECOND], index=0, next=SECOND))
+        self.assertEqual(self.view()['steps'][1]['phase'], 'queued')
+        self.assertIn(SECOND, self.view()['next'])
+        self.assertIsNone(self.view()['advance'])
+        pending.unlink()
+        self.result(FIRST)
+        self.boot.return_value = FIRST
+        self.assertIsNone(self.view()['advance'])
+        write_json(self.results / FIRST / 'staying.json',
+                   {'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()})
+        self.assertEqual(self.view()['advance'], SECOND)
+        self.assertEqual(self.view()['command'], 'testlap next ' + SECOND)
+        write_json(self.results / SECOND / 'pending.json', {})
+        self.assertIn('Next boot: ' + SECOND, self.view()['next'])
+        self.assertIsNone(self.view()['advance'])
+        self.assertFalse(self.view()['command'])
+
     def test_order_pending_and_text_only_return(self):
         view = self.view()
         self.assertEqual(view['command'], 'testlap run ' + FIRST)

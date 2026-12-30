@@ -103,6 +103,7 @@ class MakeTest(unittest.TestCase):
         self.put(self.lap / "plan.json", json.dumps({"checks": ["health"], "source": {
             "repo": "o/r", "pr": 7648, "commit": COMMIT, "title": "t", "base": "1" * 40, "files": ["a.c"]}}).encode())
         self.put(top / "root/testlap-boot", b"#!/usr/bin/python3\n")
+        self.put(top / "root/testlap-root", b"#!/usr/bin/python3\n")
         self.put(top / "root/testlap-lap.service", b"[Unit]\n")
         self.put(top / "aura.bin", AURA)
         self.put(top / "u-boot.bin", UBOOT)

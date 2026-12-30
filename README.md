@@ -7,7 +7,7 @@ uses Aura to start it once, checks the hardware against your normal boot, and dr
 Mac model, the exact commit and the results. You decide what to post.
 
 One test boot is a **lap**. You can leave the checks to run on their own or sign in to try something yourself,
-like reconnecting a dock. Testlap handles one boot at a time.
+like reconnecting a dock. Stage a batch once and the automatic laps run back to back, without a desktop login.
 
 This is an early, independent harness for **`aurora-silicon/linux`**. It uses your installed Aura and U-Boot
 to start the test kernel. It doesn't build or install pull requests from the Aura or U-Boot repositories.
@@ -15,7 +15,8 @@ to start the test kernel. It doesn't build or install pull requests from the Aur
 ## Can I use it?
 
 Start from a working Aurora Linux installation on an Apple silicon Mac. Testlap currently targets Arch-based
-systems such as Omarchy with systemd and `mkinitcpio`. You'll need Python 3.11 or newer, `sudo` access and,
+systems such as Omarchy with systemd and `mkinitcpio`. You'll need Python 3.11 or newer, permission to install
+kernels through polkit or `sudo` and,
 for pull requests, a signed-in GitHub CLI (`gh`). The CLI needs no extra Python packages.
 
 Use a coding agent that can read the [Testlap skill](skills/testlap/SKILL.md) and run local commands.
@@ -48,8 +49,9 @@ on the Mac, not in the chat. Give a new agent this prompt from the Testlap check
 > Read `skills/testlap/SKILL.md`, run `bin/testlap resume`, check the evidence and guide the next step.
 
 The agent checks the kernel, results and logs before asking for a physical action or confirmation.
-The agent gives you one action at a time and ready-to-paste commands when needed. Testlap never opens
-windows or sends notifications automatically. The terminal commands below also work without an agent.
+The agent runs the commands below for you. You approve the builds and order, authorize installation once,
+and handle physical checks and restarts when asked. No second terminal or typed `yes`. On Omarchy, the
+system may ask for authentication. Headless agents need noninteractive sudo authorization.
 
 `bin/testlap resume --json` gives any agent the same handoff. On a ready interactive boot,
 `bin/testlap resume --note 'Both displays returned after one replug.'` saves an observation for this run.
@@ -72,7 +74,8 @@ bin/testlap pr NUMBER
 bin/testlap pr NUMBER --stay
 ```
 
-Testlap shows the author, commit and selected checks. **Only approve code you trust.** A local build runs the
+Testlap shows the author, commit and selected checks. After you approve, the agent repeats the command with
+`--approve FULL_COMMIT` using that exact SHA. **Only approve code you trust.** A local build runs the
 commit's build scripts as your user. A kernel you boot has full control of the Mac. A one-time boot isn't a sandbox.
 
 Testlap looks for a build of that exact commit from GitHub Actions. If it can't find one, it builds locally.
@@ -97,10 +100,10 @@ Comparing builds? Put just those laps in order, with names the tester will recog
 bin/testlap plan 'FIRST=Control' 'SECOND=Reconnect fix'
 ```
 
-**A plan is a checklist, not an automatic boot queue.** `bin/testlap plan` shows the current step, the next
-restart and what each test needs. `bin/testlap plan --show` opens the same guide on the desktop. After each
-lap the Mac returns to your normal kernel. Continue with your agent there or run `bin/testlap plan`. A completed boot
-is not a hardware pass. `bin/testlap plan --clear` forgets the list without cancelling an armed boot.
+`plan` selects the order without touching the boot disk. Review the list before staging: `run` installs
+**all remaining laps in that plan** together. They share a baseline from the normal kernel. Use separate
+plans if they need different baselines. No hardware changes between automatic boots: use `--stay` on
+the preceding lap when someone needs to act. `plan --clear` forgets an inactive plan.
 
 ### 2. Save your work and start the lap
 
@@ -108,21 +111,26 @@ Follow the lap's setup **before** running this command. Testlap records which de
 `--before-boot` works for any lap. Only interactive laps take `--message` and `--before-return`.
 
 ```sh
-bin/testlap run LAP
+bin/testlap run
 ```
 
-Check the commit again. After you confirm, Testlap asks for `sudo`, installs the trial kernel alongside your
-normal one and sets up the next boot. **You restart the Mac** when you're ready. To change your mind before
-restarting, run `bin/testlap cancel LAP`.
+With no plan, use `bin/testlap run LAP` for a single build. With a plan, naming the first remaining lap
+checks the starting point; it does not shorten the queue. Testlap installs all the kernels before arming the
+first one. Only restart after **READY**. Before restarting you can cancel the pending boot with
+`bin/testlap cancel LAP`. The daily kernel remains the fallback.
 
 If prompted, unlock your disk promptly on the trial boot. You have about three minutes.
 
 - **Automatic:** No sign-in needed. Leave the Mac alone. Checks may briefly put it to sleep or turn Bluetooth
-  off and on. By default they get up to five minutes after startup. The Mac then restarts into your normal kernel.
+  off and on. By default they get up to five minutes after startup. Completed checks, including negative findings,
+  advance to the next approved boot. A broken check, timeout or missed boot stops the chain.
 - **With `--stay`:** Sign in and return to your agent. It checks readiness before asking you to act.
   On your own, use `bin/testlap status` and wait for **ready for manual testing**. Until then the Mac may
   restart automatically. The optional `bin/testlap plan --show` window requires GTK 4 and Python GObject.
-  Once ready, perform the requested test, write down what happened and restart normally when you're done.
+  Once ready, perform the requested test. After recording the observations and checking the next setup,
+  the agent runs `bin/testlap next NEXT_LAP` to arm the approved successor without a second system prompt.
+  Restart after **READY**. Without this step, restarting goes back to normal. The last lap always returns
+  to your normal system on restart.
 
 ### If the screen stays black
 
@@ -171,8 +179,8 @@ bin/testlap rev HEAD --source ~/src/linux --stay
 ```
 
 Then follow [step 2](#2-save-your-work-and-start-the-lap) with the printed lap name. For a before/after test of
-a single commit, prepare `HEAD~1` and `HEAD` with the same options. Run the parent first, return to your normal
-kernel, then run the change. Keep the hardware and test steps the same.
+a single commit, prepare `HEAD~1` and `HEAD` with the same options. Plan the parent first and the change second.
+Keep the hardware and test steps the same.
 
 ## Build options
 

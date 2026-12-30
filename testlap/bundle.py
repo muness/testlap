@@ -108,10 +108,10 @@ def make(lap_dir, machine, limit):
     (new / "cmdline").write_text(f"{machine['normal']['cmdline']} panic=10 watchdog.open_timeout={STARTUP_MAX}\n")
     for name in ("Image", "modules.tar.zst"):
         os.link(build / name, new / name)  # large, and the manifest catches any later change
-    parts = {"testlap-boot": ROOT_PARTS / "testlap-boot"}
+    parts = {name: ROOT_PARTS / name for name in ("testlap-boot", "testlap-root")}
     parts |= {f"units/{p.name}": p for p in ROOT_PARTS.glob("*.service")}
     parts |= {f"testlap/{p.relative_to(HERE)}": p for p in HERE.rglob("*.py")}
-    require(parts["testlap-boot"].is_file() and any(n.startswith("units/") for n in parts),
+    require(all(p.is_file() for p in parts.values()) and any(n.startswith("units/") for n in parts),
             "Testlap's own files are incomplete. Install Testlap again.")
     for name, path in parts.items():
         (new / name).parent.mkdir(parents=True, exist_ok=True)

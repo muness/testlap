@@ -28,7 +28,7 @@ normal system and reports. One boot of one build is a *lap*.
 | `testlap/bundle.py` | Trial boot image, manifest, everything root will install |
 | `testlap/report.py` | Result text and hardware row |
 | `testlap/checks/` | One module per check |
-| `root/testlap-root` | Install, arm, cancel, remove. The only part run through sudo |
+| `root/testlap-root` | One authorization to stage and arm a queue; cancel and remove |
 | `root/testlap-boot` | Runs on the trial boot: return, checks, reboot |
 | `root/*.service` | Units for `testlap-boot` |
 
@@ -100,7 +100,19 @@ recognises certain trial names.
    logs, and normally restarts. With `--stay`, a confirmed return path and completed checks allow a handoff to the
    desktop. A failed hardware check is still a finding; a crashed or timed-out check is not a completed check.
    Only the alarm can confirm that it disarmed the watchdog. `testlap status` requires its `staying.json` for the
-   **current boot** before saying the desktop is ready. The next restart boots the normal system.
+   **current boot** before saying the desktop is ready. Until a successor is armed, restart returns to normal.
+
+## Batches
+
+The user approves an ordered list, not a directory of builds. Testlap captures the baseline on the normal
+kernel and submits all selected manifest digests to one privileged invocation. Only the first boot is armed.
+An automatic lap can advance after a confirmed return and a complete result, even if a hardware finding was
+negative. A missed boot, interrupted check or mismatched identity must not advance.
+
+For a hands-on lap, the watchdog hands off first. The installing user can then acknowledge the next
+approved ID with `testlap next`. That acknowledgement doesn't select a kernel or restart the machine.
+The root-owned queue, checked installation and actual boot determine the only permitted successor.
+Boot services never run a command from the user plan. Each successor still uses Aura's one-shot marker.
 
 ## lap.json
 
@@ -142,8 +154,7 @@ plus `kernel.log`, `kernel-new-errors.txt` and `failed-units.txt`.
 
 ## Known limits
 
-- One lap at a time. Batches, promotion, rehearsal in an emulator, and boot loader, U-Boot and graphics changes are not
-  there yet.
+- Promotion, rehearsal in an emulator, and boot loader, U-Boot and graphics changes are not there yet.
 - mkinitcpio is the only initramfs tool supported.
 - Device tree overlays that a distribution adds to its normal boot image are not applied to the lap's device tree.
 - If the power fails after Linux has started but before the first note is saved, the lap is reported as never reaching
