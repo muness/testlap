@@ -1,71 +1,157 @@
 # Testlap
 
-Try a kernel from a pull request or a local Git commit on your Apple silicon Mac, once.
+**Try an Aurora Linux kernel on your Apple silicon Mac for one boot, without replacing your everyday kernel.**
 
-Testlap is for people who run Aurora Linux and want to help test it. It gets the kernel for a pull request, starts your
-Mac with it one time, checks that your hardware still works and that the change does what it says, restarts into your
-normal system and gives you a result to post.
+If someone asks “Can you test this PR on your Mac?”, give Testlap the pull request number. It gets the kernel,
+uses Aura to start it once, checks the hardware against your normal boot, and drafts a GitHub comment with your
+Mac model, the exact commit and the results. You decide what to post.
 
-**Early version.** It handles one test boot at a time, on Arch-based systems such as Omarchy.
+One test boot is a **lap**. You can leave the checks to run on their own or sign in to try something yourself,
+like reconnecting a dock. Testlap handles one boot at a time.
 
-## Use it
+This is an early, independent harness for **`aurora-silicon/linux`**. It uses your installed Aura and U-Boot
+to start the test kernel. It doesn't build or install pull requests from the Aura or U-Boot repositories.
 
-    bin/testlap onboard        # once per Mac: looks at it, changes nothing outside your home folder
-    bin/testlap pr 1234        # gets the kernel ready, after you approve the exact commit
-    bin/testlap run            # installs it next to your normal kernel; asks for your password
-                               # then restart, and leave the Mac alone for a few minutes
-    bin/testlap report         # what passed, what failed and what was not tested
-    bin/testlap report --row   # the comment for the pull request
-    bin/testlap remove         # deletes the test kernel, keeps the results
+## Can I use it?
 
-`testlap cancel` calls off a lap that has not started. `testlap status` lists them.
+Start from a working Aurora Linux installation on an Apple silicon Mac. Testlap currently targets Arch-based
+systems such as Omarchy with systemd and `mkinitcpio`. You'll need Python 3.11 or newer, `sudo` access and,
+for pull requests, a signed-in GitHub CLI (`gh`). No Python packages or AI agent required.
 
-## Choose a build
+From the top of your Testlap checkout, run these as your regular user:
 
-`pr` first looks for a CI build of the exact commit. If none is available, or you pass `--build-here`,
-it builds locally with `aurora_defconfig`. `rev` always builds locally. Allow 40 GB free for the first local build.
+```sh
+bin/testlap onboard
+gh auth status
+```
 
-For a focused comparison, use the same build profile and compiler cache for both commits:
+`onboard` checks the Mac and saves its profile in your home directory. It doesn't change how the Mac boots.
+If it lists problems, **stop there**. In particular:
 
-    bin/testlap rev HEAD~1 --source ~/src/linux --fast --compiler-cache ccache
-    bin/testlap rev HEAD --source ~/src/linux --fast --compiler-cache ccache
+- Aura's **first stage** must support one-time boots (1.0.0b4 or later). Updating the Linux package alone
+  doesn't update the first stage.
+- The trial image is unsigned. Testlap accepts boot security `off` or `audit`, not enforced or unknown.
+  Don't lower your security settings just to run a test.
+- The EFI partition must be mounted. `/boot` must be a partition on the internal disk, formatted as ext4 or FAT.
+  It can be the EFI partition itself. Testlap checks the available space and boot tools.
 
-- `--fast` on `pr` or `rev` forces a local build with the commit's Aurora distribution configuration.
-  The same checks run, but the kernel covers less than the broad CI configuration. Fast laps have separate
-  kernel releases, build directories and names (`pr7648-dist-df26a0fe` or `rev-dist-df26a0fe`).
-- `--compiler-cache ccache` or `--compiler-cache sccache` wraps Clang for local builds only. Use a trusted,
-  installed tool with its usual settings. Caching is off by default. Changing wrappers triggers a rebuild.
-  This option alone still lets `pr` download a CI build.
-- `--jobs N` sets the number of parallel build jobs.
+If `gh` isn't signed in, use `gh auth login`. For a local Git commit, [skip GitHub entirely](#build-a-local-commit).
 
-## Try a local commit or test by hand
+## Test a pull request
 
-    bin/testlap rev HEAD --source ~/src/linux --stay
-    bin/testlap status
+### 1. Choose what you want to learn
 
-`rev` builds the commit you approve, not uncommitted edits. It reads the checkout (default: the current directory)
-without changing it. Checks are selected from the changes since the first parent. Use the lap name printed by
-`rev` with `testlap run NAME`, especially if you have more than one build ready.
+Read the PR and the author's test instructions. Replace `NUMBER` with the number at the end of the Linux PR URL.
+Choose **one** command:
 
-By default the Mac restarts automatically. Add `--stay` to **either** `pr` or `rev` when preparing a lap to test
-something by hand. Sign in after restarting and run `testlap status`. **Wait for `ready for manual testing` before
-starting work.** Until then, a timeout or a failed handoff can still restart the Mac. The limit applies to the
-automatic checks, not the manual session.
+```sh
+# Check whether the Mac boots and the automatic checks pass.
+bin/testlap pr NUMBER
+```
 
-For example, check both monitors, unplug and reconnect the dock, then check both pictures again. Restart normally
-when done. `testlap report NAME` covers the automatic checks only; record your observations separately. A general
-health check cannot tell whether a monitor displayed a picture.
+```sh
+# Or keep the test kernel running so you can try the change yourself.
+bin/testlap pr NUMBER --stay
+```
 
-## What it does to your Mac
+Testlap shows the author, commit and selected checks. **Only approve code you trust.** A local build runs the
+commit's build scripts as your user. A kernel you boot has full control of the Mac. A one-time boot isn't a sandbox.
 
-- Your normal kernel, boot image, boot menu and macOS are not changed.
-- The test kernel is set up for one start only. Aura, the boot loader, marks it as used before loading it, so if it
-  hangs, the next start is your normal system.
-- A pull request is someone else's code, and during the lap it controls the whole Mac. Look at who wrote it and what it
-  changes before you approve it. Nothing can take back what a harmful kernel does while it runs.
+Testlap looks for a build of that exact commit from GitHub Actions. If it can't find one, it builds locally.
+Allow **40 GiB free** for the first local build. See [build options](#build-options) if space or time is tight.
 
-## Tests
+When you see `prepared`, nothing is installed. Note the printed lap name, for example `pr7347-8fb3820f`.
+Use **your** name in place of `LAP` below. `bin/testlap status` lists your laps.
 
-    python3 -m unittest discover -s tests
+### 2. Save your work and start the lap
 
-How it works: [docs/design.md](docs/design.md).
+Connect the devices you want to test. Testlap records what's present now so it can tell you what's missing later.
+
+```sh
+bin/testlap run LAP
+```
+
+Check the commit again. After you confirm, Testlap asks for `sudo`, installs the trial kernel alongside your
+normal one and sets up the next boot. **You restart the Mac** when you're ready. To change your mind before
+restarting, run `bin/testlap cancel LAP`.
+
+If prompted, unlock your disk promptly on the trial boot. You have about three minutes.
+
+- **Automatic:** No sign-in needed. Leave the Mac alone. Checks may briefly put it to sleep or turn Bluetooth
+  off and on. By default they get up to five minutes after startup. The Mac then restarts into your normal kernel.
+- **With `--stay`:** Sign in, return to the Testlap directory and run `bin/testlap status`.
+  **Wait for `ready for manual testing` before starting work.** Until then the Mac may restart automatically.
+  Once ready, perform the requested test, write down what happened and restart normally when you're done.
+
+### If the screen stays black
+
+Aura marks the trial as used before loading it, so the next start should use your normal kernel. If the screen
+stays dark for more than 10 minutes with the default settings, hold the power button until the Mac turns off,
+then turn it back on. If you had to force a restart, say so in your report. Don't count a missing result as a pass.
+
+## Send the author a useful result
+
+Back on your normal kernel, return to the Testlap directory:
+
+```sh
+bin/testlap report LAP
+bin/testlap report LAP --row
+```
+
+The first command explains the result and shows where the logs are. The second prints a **hardware row**:
+a Markdown comment you can review and paste into the original PR. Neither command posts anything.
+
+Check the **Not tested** section. Every lap checks for missing hardware and new kernel problems. Some changes
+also select a specific check, such as Bluetooth sleep or SSD idle after sleep. **A general check can pass
+without testing the fix.** Skipped or inconclusive checks aren't evidence that a feature works.
+
+For a hands-on test, add what you did and what you saw. For example, a display connector can be detected
+while the screen is black. A useful observation would be:
+
+> Both monitors showed a picture before I unplugged the dock. After reconnecting it, the ultrawide came back
+> but the 4K panel stayed black on two of three attempts. On my normal kernel both came back three times.
+
+Review logs for private information before sharing excerpts. If there's no result, include the lap name,
+which screen you reached and how you got back to your normal system.
+
+When you're finished, remove the installed trial kernel. Testlap keeps the results.
+
+```sh
+bin/testlap remove LAP
+```
+
+## Build a local commit
+
+Use `rev` with a Git checkout of the Linux kernel. It builds the commit you approve, ignores uncommitted edits
+and leaves your checkout alone. It selects checks from the difference against the commit's first parent.
+
+```sh
+bin/testlap rev HEAD --source ~/src/linux --stay
+```
+
+Then follow [step 2](#2-save-your-work-and-start-the-lap) with the printed lap name. For a before/after test of
+a single commit, prepare `HEAD~1` and `HEAD` with the same options. Run the parent first, return to your normal
+kernel, then run the change. Keep the hardware and test steps the same.
+
+## Build options
+
+Testlap reuses previous build work automatically. For local builds you'll need a kernel toolchain including
+Clang/LLVM, Rust with `rust-src`, `bindgen` and `pahole`. Testlap lists missing tools before compiling.
+
+| Option | When to use it |
+| --- | --- |
+| `pr NUMBER --build-here` | Build the PR locally even if GitHub has a matching build. |
+| `--fast` | Build locally with that commit's smaller Aurora distribution configuration. It runs the same checks but includes fewer drivers than the broad CI configuration. It has a separate build cache and `-dist-` lap name. |
+| `--compiler-cache sccache` or `--compiler-cache ccache` | Use an installed compiler cache for local C builds. This alone doesn't bypass GitHub builds. Keep the same wrapper across builds to avoid recompiling. |
+| `--jobs 4` | Limit parallel build jobs on a busy Mac. |
+
+For example, with `sccache` installed:
+
+```sh
+bin/testlap rev HEAD --source ~/src/linux --fast --compiler-cache sccache --stay
+```
+
+## For contributors
+
+See the [boot and recovery design](docs/design.md), the [automatic checks](testlap/checks/) and the optional
+[agent skill](skills/testlap/SKILL.md). Run the harness tests with `python3 -m unittest discover -s tests`.
