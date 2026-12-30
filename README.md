@@ -62,6 +62,14 @@ Allow **40 GiB free** for the first local build. See [build options](#build-opti
 
 When you see `prepared`, nothing is installed. Note the printed lap name, for example `pr7347-8fb3820f`.
 Use **your** name in place of `LAP` below. `bin/testlap status` lists your laps.
++
++For a `--stay` lap, you can customize the desktop prompt before you run it:
++
++```sh
++bin/testlap prompt LAP --message 'Check both displays before and after reconnecting the dock.'
++```
++
++Testlap saves this plain text for that lap only. Preparing several laps doesn't queue them: each `run` arms one boot.
 
 ### 2. Save your work and start the lap
 
@@ -79,8 +87,10 @@ If prompted, unlock your disk promptly on the trial boot. You have about three m
 
 - **Automatic:** No sign-in needed. Leave the Mac alone. Checks may briefly put it to sleep or turn Bluetooth
   off and on. By default they get up to five minutes after startup. The Mac then restarts into your normal kernel.
-- **With `--stay`:** Sign in, return to the Testlap directory and run `bin/testlap status`.
-  **Wait for `ready for manual testing` before starting work.** Until then the Mac may restart automatically.
+- **With `--stay`:** Sign in and **wait for the desktop prompt**. At sign-in, Testlap uses XDG autostart
+  and `notify-send` (libnotify) to alert you once this boot is ready. Until then the Mac may restart automatically.
+  No notification? Run `bin/testlap status` for the instructions and wait for `ready for manual testing`.
+  `bin/testlap prompt` shows the current lap's prompt again once ready.
   Once ready, perform the requested test, write down what happened and restart normally when you're done.
 
 ### If the screen stays black

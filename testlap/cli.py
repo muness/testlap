@@ -1,10 +1,13 @@
 """The testlap command. Each command says what it did and what to do next."""
 import argparse
+import html
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import time
 
 from . import bundle, checks, machine, report, source
 from .common import Refuse, lap_dir, read_json, require, sha256, state_dir, write_json
@@ -146,8 +149,8 @@ def run(args):
     src = data["source"]
     print(f"{lap.name}: {src['title']}\ncommit {src['commit']}\nkernel {data['release']}\nfiles  {digest}")
     after = ("It restarts into your normal system by itself." if not data.get("stay") else
-             "Sign in and run testlap status. Wait for 'ready for manual testing' before doing any work:\n"
-             "    until then the Mac may still restart automatically. Restart normally when you finish testing.")
+             "Sign in and wait for the desktop prompt or 'ready for manual testing' in testlap status.\n"
+             "    Until then the Mac may restart automatically. Restart normally when done. No other lap will start.")
     print(f"""
 What will happen:
  1. You type your password and Testlap installs the test kernel next to your normal one.
@@ -162,6 +165,8 @@ It starts your normal system.""")
     write_json(lap / "baseline.json", checks.baseline(names, data["machine"], Path("/")))
     as_root("install", lap.name, "--bundle", manifest.parent, "--manifest", digest)
     as_root("arm", lap.name, "--baseline", lap / "baseline.json")
+    if data.get("stay"):
+        register_prompt(lap)
     print(f"\nREADY. Restart when you like. Afterwards: testlap report {lap.name}\nChanged your mind? testlap cancel {lap.name}")
     return 0
 
@@ -188,6 +193,93 @@ def running_lap():
     return chosen.read_bytes().rstrip(b"\0").decode("ascii") if chosen.is_file() else None
 
 
+def manual_ready(state):
+    """Only the alarm's acknowledgement from this boot releases the desktop."""
+    ready = state / "staying.json"
+    return (ready.is_file() and
+            read_json(ready).get("boot_id") == Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+
+
+def login_entry(lap):
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return config / "autostart" / f"testlap-{lap.name}.desktop"
+
+
+def register_prompt(lap):
+    """User session only. A missing desktop must not obscure the fact that the Mac is already armed."""
+    entry = login_entry(lap)
+    program = str(HOME / "bin/testlap")
+    if not shutil.which("notify-send") or not program.isprintable():
+        print("Desktop prompt unavailable. After signing in, check testlap status.", file=sys.stderr)
+        return
+    # Exec is a desktop entry, not a shell. No commit title or user message goes into the command.
+    program = re.sub(r'(["`$\\])', r'\\\1', program).replace("\\", "\\\\").replace("%", "%%")
+    try:
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        with entry.open("x", encoding="utf-8") as f:
+            f.write("[Desktop Entry]\nType=Application\nName=Testlap manual check\n"
+                    f'Exec="{program}" prompt {lap.name} --on-login\n')
+    except OSError as err:
+        print(f"Could not set up the desktop prompt: {err}. After signing in, check testlap status.", file=sys.stderr)
+
+
+def clear_prompt(lap):
+    entry = login_entry(lap)
+    try:
+        if entry.is_file() and entry.read_text(encoding="utf-8").endswith(f'" prompt {lap.name} --on-login\n'):
+            entry.unlink()
+    except (OSError, UnicodeError) as err:
+        print(f"Could not clean up {entry}: {err}", file=sys.stderr)
+
+
+def instruction(lap):
+    path = lap / "manual.txt"
+    return path.read_text(encoding="utf-8") if path.is_file() else "Test the change and note what happens."
+
+
+def prompt(args):
+    current = running_lap()
+    if args.on_login and current != args.lap:
+        return 0
+    name = args.lap or current
+    require(name, "No lap is running. Use testlap prompt LAP --message TEXT to set a reminder.")
+    lap = pick(name)
+    manifest = lap / "bundle/lap.json"
+    require(manifest.is_file(), f"{name} is not prepared yet.")
+    data = read_json(manifest)
+    require(data.get("stay"), f"{name} restarts automatically. Only --stay laps have a manual step.")
+    if args.message is not None:
+        message = args.message.strip()
+        require(message and message.isprintable(), "Write the manual check on one line.")
+        (lap / "manual.txt").write_text(message, encoding="utf-8")
+        print(f"Manual check for {name}: {message}")
+        if name != current:
+            return 0
+    require(name == current, f"{name} is not running. See: testlap status")
+    state = RESULTS / name
+    if args.on_login:
+        # Login can precede the checks. Never block the boot services or infer readiness from a timer.
+        end = time.monotonic() + data["limit"] + 60
+        while time.monotonic() < end and not manual_ready(state):
+            time.sleep(1)
+        # The desktop can start autostart applications before its notification server.
+        if shutil.which("gdbus"):
+            subprocess.run(["gdbus", "wait", "--session", "--timeout", "30", "org.freedesktop.Notifications"])
+    require(manual_ready(state), "Not ready yet. The Mac may restart automatically. Check testlap status.")
+    # Many desktops show only two lines. Keep the full instruction in status.
+    body = f"{instruction(lap)}\nRestart when done. No lap queued."
+    print(f"{name} is ready for manual testing.\n{body}", flush=True)
+    try:
+        sent = subprocess.run(["notify-send", "-a", "Testlap", "-u", "critical", "-t", "0", "--",
+                               f"Testlap: {name} is ready", html.escape(body, quote=False)], timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise Refuse(f"Desktop prompt unavailable: {err}. Use testlap status.") from err
+    require(sent.returncode == 0, "Could not show the desktop prompt. Use testlap status.")
+    if args.on_login:
+        clear_prompt(lap)
+    return 0
+
+
 def status(args):
     found = laps()
     current = running_lap()
@@ -197,12 +289,11 @@ def status(args):
         plan = read_json(lap / "plan.json")
         state = RESULTS / lap.name
         if current == lap.name:
-            ready = state / "staying.json"
-            if (plan.get("stay") and ready.is_file() and
-                    read_json(ready)["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()):
-                label = "ready for manual testing; restart when done"
-            else:
-                label = "running; may restart automatically"
+            if plan.get("stay") and manual_ready(state):
+                print(f"{lap.name:20} ready for manual testing; restart when done. No other lap is queued.\n"
+                      f"  {instruction(lap)}\n  Automatic results: testlap report {lap.name}")
+                continue
+            label = "running; may restart automatically"
         elif (state / "results/result.json").is_file():
             label = "has a result"
         elif state.is_dir():
@@ -219,6 +310,7 @@ def root_action(name, done):
     def action(args):
         lap = pick(args.lap, ready=True)
         as_root(name, lap.name)
+        clear_prompt(lap)
         print(done.format(lap.name))
         return 0
     return action
@@ -268,6 +360,10 @@ def main(argv=None):
     p.add_argument("lap", nargs="?")
     p.add_argument("--row", action="store_true", help="print only the comment for the pull request")
     command("status", status, "List laps")
+    p = command("prompt", prompt, "Show the current manual check again or set one for a prepared interactive lap")
+    p.add_argument("lap", nargs="?")
+    p.add_argument("--message", help="what to do when this lap is ready, on one line")
+    p.add_argument("--on-login", action="store_true", help=argparse.SUPPRESS)
 
     args = parser.parse_args(argv)
     if os.geteuid() == 0:
