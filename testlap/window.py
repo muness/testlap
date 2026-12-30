@@ -40,6 +40,10 @@ def show(snapshot) -> bool:
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7,
                        margin_top=22, margin_bottom=24, margin_start=26, margin_end=26)
         body.append(label(plan["headline"], 1.55, bold=True))
+        if not plan["waiting"]:
+            body.append(label("Continue with your agent", 1.15, bold=True))
+            body.append(label("Your agent can run testlap resume to review this boot and guide the next step."))
+            body.append(label("If testing on your own", bold=True))
         body.append(label(plan["detail"], 1.12))
         body.append(Gtk.Separator(margin_top=12, margin_bottom=8))
         body.append(label("Restart instructions", 1.15, bold=True))

@@ -44,7 +44,8 @@ def _step(name, spec, current, state, ready):
     mode = 'Sign in · manual test' if manual else 'No login · automatic restart'
     task = instruction(lap) if manual else 'Leave the Mac alone. Unlock the disk if asked.'
     label = spec.get('label') or ' '.join(src['title'].split())
-    row = dict(id=name, label=label, current=name == current, task=task,
+    row = dict(id=name, label=label, current=name == current, task=task, manual=bool(manual),
+               commit=src['commit'], release=data['release'], observations=[],
                mode=f"{mode} · {checks} (up to {data['limit']}s)")
     result = state / 'results/result.json'
     if name == current and not (manual and ready(state)):
@@ -55,7 +56,16 @@ def _step(name, spec, current, state, ready):
         return dict(row, state='Cancelled', phase='cancelled')
     if result.is_file():
         outcome = read_json(result)
-        status = report.verdict(outcome, data)[0]
+        status, reason = report.verdict(outcome, data)
+        row.update(verdict=status, reason=reason, started=outcome.get('started'), logs=str(result.parent))
+        evidence = lap / 'observations'
+        if evidence.is_dir():
+            row['evidence'] = str(evidence)
+            notes = evidence / 'notes.json'
+            if notes.is_file() and row['started']:
+                saved = read_json(notes)
+                if saved['started'] == row['started']:
+                    row['observations'] = saved['notes']
         summary = {'pass': 'passed', 'fail': 'failed', 'inconclusive': 'inconclusive'}[status]
         row['mode'] += f' · checks {summary}'
     if name == current:
@@ -133,7 +143,37 @@ def snapshot(selected, current, results, ready):
         after = 'No further test is scheduled.'
         command = 'testlap report ' + steps[-1]['id']
     return dict(headline=headline, detail=detail, next=after, command=command, waiting=waiting, steps=steps,
-                to_arm=to_arm)
+                to_arm=to_arm, running=current)
+
+
+def review(view):
+    """What the agent can do before asking the tester for anything."""
+    if view['waiting']:
+        return 'Wait for this boot to hand off or restart. No physical tests yet. Check testlap resume again.'
+    if view['running']:
+        if not any(s['current'] for s in view['steps']):
+            return 'Stop: the running trial is outside this selection. Identify it with testlap status.'
+        return ('Inspect the running kernel, checks, device state and logs. Compare with prior observations. '
+                'Ask only for the next outstanding physical action or observation; do not repeat recorded work.')
+    if view['to_arm']:
+        return ('Review prior results and observations first. Check the next kernel and setup. '
+                'If appropriate, give the tester the run command; only they arm and restart.')
+    if any(s['phase'] in ('cancelled', 'interrupted', 'pending') for s in view['steps']) or not view['command']:
+        return 'Resolve the boot state before continuing. Do not arm or restart.'
+    return 'Compare checks, logs and observations. Report gaps separately. Never publish without approval.'
+
+
+def handoff(view):
+    lines = [f"Running: {view['kernel']}", view['agent'], '', text(view)]
+    for step in view['steps']:
+        lines.extend(['', f"{step['id']} · {step['commit']}"])
+        if 'verdict' in step:
+            lines.append(f"Automatic checks: {step['verdict']}. {step['reason']}")
+            lines.append(f"Logs: {step['logs']}")
+        if 'evidence' in step:
+            lines.append(f"Local evidence: {step['evidence']}")
+        lines.extend('Observation: ' + note for note in step['observations'])
+    return '\n'.join(lines)
 
 
 def text(view):

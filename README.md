@@ -37,6 +37,17 @@ If it lists problems, **stop there**. In particular:
 
 If `gh` isn't signed in, use `gh auth login`. For a local Git commit, [skip GitHub entirely](#build-a-local-commit).
 
+## Continuing with an agent
+
+After a restart, continue your agent session as usual. The [Testlap skill](skills/testlap/SKILL.md) tells the
+agent to run `bin/testlap resume` first, inspect the kernel, results and logs, and ask only for the next physical
+action or confirmation. Testlap doesn't start agents, send messages or depend on a particular terminal.
+The desktop checklist and commands below also work without an agent.
+
+`bin/testlap resume --json` gives any agent the same handoff. On a ready interactive boot,
+`bin/testlap resume --note 'Both displays returned after one replug.'` saves an observation for this run.
+Notes stay local, separate from automatic verdicts and public hardware rows.
+
 ## Test a pull request
 
 ### 1. Choose what you want to learn

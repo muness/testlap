@@ -1,5 +1,6 @@
 from contextlib import redirect_stdout
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -37,6 +38,7 @@ class BootPlan(unittest.TestCase):
     def result(self, name, reason='checks'):
         write_json(self.results / name / 'results/result.json',
                    dict(identity='ok', reached_linux=True, release=name, commit=name[4:] * 5, ended_by=reason,
+                        started='2026-12-01T08:00:00Z',
                         checks=[dict(name='health', status='pass', title='General health')]))
         write_json(self.results / name / 'returned.json', {})
 
@@ -93,6 +95,43 @@ class BootPlan(unittest.TestCase):
         self.assertEqual(cli.main(['plan', '--clear']), 0)
         self.assertTrue(pending.is_file())
         self.assertFalse(itinerary.load())
+
+    def test_agent_resumes_from_evidence_not_the_latest_build(self):
+        self.result(FIRST)
+        self.boot.return_value = FIRST
+        note = 'One replug; two link resets. Both pictures returned.'
+        with patch.object(cli.os, 'uname') as uname, redirect_stdout(io.StringIO()) as out:
+            uname.return_value.release = FIRST
+            self.assertEqual(cli.main(['resume', '--json']), 0)
+            self.assertIn('No physical tests', json.loads(out.getvalue())['agent'])
+            write_json(self.results / FIRST / 'staying.json',
+                       {'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()})
+            self.assertEqual(cli.main(['resume', '--note', note]), 0)
+            self.boot.return_value = None
+            uname.return_value.release = 'daily'
+            with redirect_stdout(io.StringIO()) as returned:
+                self.assertEqual(cli.main(['resume', '--json']), 0)
+            view = json.loads(returned.getvalue())
+            self.assertEqual(view['kernel'], 'daily')
+            self.assertEqual(view['steps'][0]['observations'], [note])
+            self.assertIn('Observation: ' + note, itinerary.handoff(view).splitlines())
+            self.assertEqual(view['command'], 'testlap run ' + SECOND)
+            self.assertNotIn(note, (self.results / FIRST / 'results/result.json').read_text())
+            write_json(self.results / FIRST / 'results/result.json', {'started': 'another run'})
+            self.assertEqual(self.view()['steps'][0]['observations'], [])
+            self.assertIn('Resolve', itinerary.review(self.view()))
+
+    def test_agent_single_run_and_identity_mismatch(self):
+        itinerary.path().unlink()
+        write_json(cli.state_dir() / 'last-run.json', {FIRST: self.plan[FIRST]})
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(['resume']), 0)
+            self.assertIn(FIRST, out.getvalue())
+            self.assertNotIn(SECOND, out.getvalue())
+        self.boot.return_value = FIRST
+        with patch('sys.stderr', new=io.StringIO()) as err:
+            self.assertEqual(cli.main(['resume']), 1)
+            self.assertIn('does not match', err.getvalue())
 
     def test_duplicate_missing_active_or_changed_commit(self):
         for names, current in (([FIRST, FIRST], None), ([SECOND], FIRST)):

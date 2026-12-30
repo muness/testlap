@@ -1,6 +1,7 @@
 """The testlap command. Each command says what it did and what to do next."""
 import argparse
 import html
+import json
 import os
 from pathlib import Path
 import re
@@ -174,11 +175,16 @@ It starts your normal system.""")
     write_json(lap / "baseline.json", checks.baseline(names, data["machine"], Path("/")))
     as_root("install", lap.name, "--bundle", manifest.parent, "--manifest", digest)
     as_root("arm", lap.name, "--baseline", lap / "baseline.json")
+    if not selected:
+        try:
+            write_json(state_dir() / "last-run.json", {lap.name: {"commit": data["source"]["commit"]}})
+        except OSError as err:
+            print(f"Could not save the handoff: {err}. After restart: testlap resume {lap.name}", file=sys.stderr)
     if data.get("stay") or selected:
         register_prompt(lap)
     if selected:
         print(itinerary.text(boot_plan(selected)))
-    print(f"\nREADY. Restart when you like. Afterwards: testlap report {lap.name}\nChanged your mind? testlap cancel {lap.name}")
+    print(f"\nREADY. Restart when you like. Have your agent run: testlap resume\nChanged your mind? testlap cancel {lap.name}")
     return 0
 
 
@@ -248,6 +254,38 @@ def clear_prompt(lap):
 
 def boot_plan(selected):
     return itinerary.snapshot(selected, running_lap(), RESULTS, manual_ready)
+
+
+def resume(args):
+    """Give an already resumed agent live facts, never a command to start an agent."""
+    current = running_lap()
+    selected = itinerary.load()
+    if args.lap:
+        selected = {args.lap: {}}
+    elif not selected:
+        last = state_dir() / "last-run.json"
+        selected = read_json(last) if last.is_file() else {}
+        if current and current not in selected:
+            selected = {current: {}}
+    require(selected, "No active plan or saved run. Use testlap status, then testlap resume LAP.")
+    view = itinerary.snapshot(selected, current, RESULTS, manual_ready)
+    release = os.uname().release
+    for step in view["steps"]:
+        if step["current"]:
+            require(step["release"] == release,
+                    f"Running kernel {release} does not match {step['id']}. Stop and investigate.")
+    if args.note is not None:
+        step = next((s for s in view["steps"] if s["current"]), None)
+        require(step and step["phase"] == "ready" and step.get("started"),
+                "Only record observations on the current ready lap with a result.")
+        text = args.note.strip()
+        require(text and text.isprintable(), "Write the observation on one line.")
+        step["observations"].append(text)
+        write_json(lap_dir(current) / "observations/notes.json",
+                   {"started": step["started"], "notes": step["observations"]})
+    view.update(kernel=release, agent=itinerary.review(view))
+    print(json.dumps(view, ensure_ascii=False) if args.json else itinerary.handoff(view))
+    return 0
 
 
 def plan(args):
@@ -427,6 +465,10 @@ def main(argv=None):
     p.add_argument("lap", nargs="?")
     p.add_argument("--row", action="store_true", help="print only the comment for the pull request")
     command("status", status, "List laps")
+    p = command("resume", resume, "Brief a returning agent on this boot, evidence and next checks")
+    p.add_argument("lap", nargs="?", help="one specific lap instead of the active plan")
+    p.add_argument("--json", action="store_true", help="print the handoff as structured data")
+    p.add_argument("--note", help="record a physical observation for the current ready lap, separate from checks")
     p = command("plan", plan, "Show or replace the boot plan. This never arms a kernel.")
     p.add_argument("entries", metavar="LAP[=LABEL]", nargs="*", help="prepared laps in test order, with optional names")
     p.add_argument("--show", action="store_true", help="open the desktop boot plan")
