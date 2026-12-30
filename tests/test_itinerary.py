@@ -42,7 +42,7 @@ class BootPlan(unittest.TestCase):
                         checks=[dict(name='health', status='pass', title='General health')]))
         write_json(self.results / name / 'returned.json', {})
 
-    def test_order_pending_and_login(self):
+    def test_order_pending_and_text_only_return(self):
         view = self.view()
         self.assertEqual(view['command'], 'testlap run ' + FIRST)
         self.assertEqual([s['label'] for s in view['steps']], ['Control', 'Fix'])
@@ -51,6 +51,7 @@ class BootPlan(unittest.TestCase):
         pending = self.results / FIRST / 'pending.json'
         write_json(pending, {})
         self.assertIn(FIRST, self.view()['headline'])
+        self.assertFalse(self.view()['command'])
         self.assertIsNone(self.view()['to_arm'])
         pending.unlink()
         self.result(FIRST)
@@ -61,20 +62,23 @@ class BootPlan(unittest.TestCase):
         self.assertNotIn('Check both screens.', self.view()['detail'])
         write_json(ack, {'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()})
         self.assertEqual(self.view()['detail'], 'Check both screens.')
+        self.assertEqual(self.view()['position'], 1)
+        self.assertIn(f'Control [{FIRST}]', itinerary.text(self.view()).splitlines()[0])
         self.assertIn('normal kernel', self.view()['next'])
         self.assertIsNone(self.view()['to_arm'])
         self.assertIn('Not armed', self.view()['steps'][1]['state'])
         self.assertEqual(cli.main(['plan', FIRST, SECOND]), 0)
-        entry = cli.login_entry(lap_dir(FIRST))
-        login = ['prompt', FIRST, '--on-login']
-        with patch.object(cli.window, 'show', side_effect=lambda snapshot: snapshot()) as show:
-            self.assertEqual(cli.main(login), 0)
-            self.assertTrue(entry.is_file())
-            self.boot.return_value = None
-            self.assertEqual(cli.main(login), 0)
-            self.assertEqual(show.call_count, 2)
-            self.assertFalse(entry.exists())
-            self.assertEqual(self.view()['command'], 'testlap run ' + SECOND)
+        self.assertFalse((Path(os.environ['XDG_CONFIG_HOME']) / 'autostart').exists())
+        self.boot.return_value = None
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(['plan']), 0)
+        self.assertIn('testlap run ' + SECOND, out.getvalue().splitlines())
+        self.assertIsNone(self.view()['position'])
+        self.assertIn('no Testlap kernel', out.getvalue().splitlines()[0])
+        self.boot.return_value = SECOND
+        self.assertEqual(self.view()['position'], 2)
+        self.assertIn(SECOND, itinerary.text(self.view()).splitlines()[0])
+        self.boot.return_value = None
         self.result(SECOND)
         self.assertIn('testlap report', self.view()['command'])
         self.assertIn('observations', self.view()['detail'])

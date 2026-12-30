@@ -1,5 +1,7 @@
 """A tester's ordered plan. It describes one-shot boots; it never arms one."""
 
+import os
+
 from . import report
 from .common import lap_dir, read_json, require, state_dir
 
@@ -91,14 +93,20 @@ def snapshot(selected, current, results, ready):
     command = ''
     to_arm = None
     waiting = False
+    position = steps.index(active) + 1 if active else None
     if active:
-        position = f"{steps.index(active) + 1} of {len(steps)}"
+        running = f"Current run {position}/{len(steps)}: {active['label']} [{current}]"
+    elif current:
+        running = f"Current run: {current} (outside this plan)"
+    else:
+        running = 'Current boot: no Testlap kernel running'
+    if active:
         waiting = active['phase'] == 'wait'
         if waiting:
-            headline = f'Wait for checks · {position}'
+            headline = 'Wait for checks'
             detail = 'Do not start testing yet. This Mac may still restart automatically.'
         else:
-            headline = f'Ready for manual testing · {position}'
+            headline = 'Ready for manual testing'
             detail = active['task']
         after = 'Next boot: your normal kernel.'
         if not waiting:
@@ -121,7 +129,7 @@ def snapshot(selected, current, results, ready):
         headline = 'Next boot: ' + pending['id']
         detail = 'Save your work. Restart only after testlap run says READY. Unlock the disk if asked.'
         after = pending['mode'] + '. The following restart returns to your normal kernel.'
-        command = 'To cancel: testlap cancel ' + pending['id']
+        after += f" To call it off: testlap cancel {pending['id']}."
     elif stopped and stopped['phase'] == 'cancelled':
         headline = 'Trial cancelled · ' + stopped['id']
         detail = 'Remove the cancelled installation before reusing it, or replace the plan.'
@@ -143,7 +151,7 @@ def snapshot(selected, current, results, ready):
         after = 'No further test is scheduled.'
         command = 'testlap report ' + steps[-1]['id']
     return dict(headline=headline, detail=detail, next=after, command=command, waiting=waiting, steps=steps,
-                to_arm=to_arm, running=current)
+                to_arm=to_arm, running=current, position=position, current_line=running, kernel=os.uname().release)
 
 
 def review(view):
@@ -164,7 +172,7 @@ def review(view):
 
 
 def handoff(view):
-    lines = [f"Running: {view['kernel']}", view['agent'], '', text(view)]
+    lines = [text(view), '', view['agent']]
     for step in view['steps']:
         lines.extend(['', f"{step['id']} · {step['commit']}"])
         if 'verdict' in step:
@@ -177,9 +185,9 @@ def handoff(view):
 
 
 def text(view):
-    lines = [view['headline'], view['detail']]
+    lines = [view['current_line'], f"Kernel: {view['kernel']}", view['headline'], view['detail']]
     if view['command']:
-        lines.append('  ' + view['command'])
+        lines.append(view['command'])
     lines.append(view['next'])
     for i, step in enumerate(view['steps'], 1):
         lines.extend(['', f"{i}. {step['label']} ({step['id']}) · {step['state']}", '   ' + step['mode']])

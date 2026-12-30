@@ -13,7 +13,7 @@ normal system and reports. One boot of one build is a *lap*.
    before approval; uncommitted edits are not included. Local builds of `rev` never fall back to GitHub.
 4. A lap is armed at most once. Every interruption ends on the normal system.
 5. The root part uses only files it has copied to root-owned places and checked against the approved manifest digest.
-   No boot service reads from a home folder. The optional sign-in reminder runs as the desktop user.
+   No boot service reads from a home folder.
 6. An unknown or unsupported state is refused with a plain reason. A check that cannot run says so; it never passes.
 7. Python 3 standard library only, plus tools the distribution already has. No network access in the root part.
 
@@ -34,11 +34,10 @@ normal system and reports. One boot of one build is a *lap*.
 
 The user's `boot-plan.json` names the selected laps in order, pinned to their commits. Each manual task
 lives in `manual.txt` beside `plan.json`, outside the boot bundle. Neither is a privileged input.
-`run` registers a per-lap XDG autostart entry for interactive or planned boots. On graphical login the
-window waits for the current lap's `staying.json` with this boot ID, just like `status`. A saved result
-alone is insufficient. Without GTK, `notify-send` gives the handoff once ready. A planned lap keeps its
-entry until the normal system's return login, when the plan shows the next command or the results.
-Cancellation and removal also clear the entry. The guide cannot arm, restart or change a verdict.
+The returning agent reads `testlap resume` for the current boot, evidence and next step. Session
+restoration belongs to the agent. Like `status`, this requires `staying.json` with this boot ID for
+interactive readiness. A saved result alone is insufficient. No login hook is needed. The only GUI
+is the explicitly requested `plan --show` view. It cannot arm, restart or change a verdict.
 
 User state is `${XDG_DATA_HOME:-~/.local/share}/testlap`, called `$STATE`:
 

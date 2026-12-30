@@ -39,7 +39,9 @@ def show(snapshot) -> bool:
     def render(plan):
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7,
                        margin_top=22, margin_bottom=24, margin_start=26, margin_end=26)
-        body.append(label(plan["headline"], 1.55, bold=True))
+        body.append(label(plan["current_line"], 1.55, bold=True))
+        body.append(label("Kernel: " + plan["kernel"]))
+        body.append(label(plan["headline"], 1.15, bold=True))
         if not plan["waiting"]:
             body.append(label("Continue with your agent", 1.15, bold=True))
             body.append(label("Your agent can run testlap resume to review this boot and guide the next step."))

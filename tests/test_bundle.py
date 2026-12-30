@@ -233,7 +233,7 @@ class MakeTest(unittest.TestCase):
                     cli.status(None)
                 self.assertEqual("ready for manual testing" in output.getvalue(), ready)
 
-    def test_login_waits_for_this_boot_and_displays_the_saved_manual_step(self):
+    def test_prompt_prints_only_after_this_boot_hands_off(self):
         plan = self.lap / "plan.json"
         plan.write_text(json.dumps({**json.loads(plan.read_text()), "stay": True}))
         digest = self.make()
@@ -242,38 +242,20 @@ class MakeTest(unittest.TestCase):
         self.put(ack, b'{"boot_id":"previous"}')
         self.put(state / LAP / "results/result.json", b"{}")
         message = "Reconnect A & B <once>; check both screens."
-        config = self.lap.parent / "config"
-        desk = config / "autostart" / f"testlap-{LAP}.desktop"
-        with (mock.patch.dict(os.environ, XDG_CONFIG_HOME=str(config)),
-              mock.patch.object(cli, "RESULTS", state), mock.patch.object(cli, "lap_dir", return_value=self.lap),
+        with (mock.patch.object(cli, "RESULTS", state), mock.patch.object(cli, "lap_dir", return_value=self.lap),
               mock.patch.object(cli, "running_lap", return_value=None) as current,
               mock.patch.object(cli.os, "geteuid", return_value=1000),
-              mock.patch.object(cli.shutil, "which", side_effect=lambda name: name if name == "notify-send" else None),
-              mock.patch.object(cli.window, "show", return_value=False),
-              mock.patch.object(cli.subprocess, "run") as send, redirect_stdout(io.StringIO())):
-            send.return_value.returncode = 0
+              mock.patch("sys.stderr", new=io.StringIO()), redirect_stdout(io.StringIO()) as output):
             self.assertEqual(cli.main(["prompt", LAP, "--message", message]), 0)
             self.assertEqual(sha256(self.lap / "bundle/lap.json"), digest)
-            cli.register_prompt(self.lap)
-            self.assertNotIn(message, desk.read_text())
-            login = ["prompt", LAP, "--on-login"]
-            for current.return_value in (None, "rev-abcdef12"):
-                self.assertEqual(cli.main(login), 0)
-                self.assertTrue(desk.is_file())
+            output.seek(0)
+            output.truncate()
             current.return_value = LAP
-
-            def handoff(seconds):
-                send.assert_not_called()
-                self.put(ack, json.dumps({"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}).encode())
-
-            with mock.patch.object(cli.time, "sleep", handoff):
-                self.assertEqual(cli.main(login), 0)
-            self.assertFalse(desk.exists())
-            self.assertEqual(send.call_count, 1)
-            title, body = send.call_args.args[0][-2:]
-            self.assertIn(LAP, title)
-            self.assertIn("Reconnect A &amp; B &lt;once&gt;", body)
-            self.assertIn("Restart", body)
+            self.assertEqual(cli.main(["prompt"]), 1)
+            self.assertNotIn(message, output.getvalue())
+            self.put(ack, json.dumps({"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}).encode())
+            self.assertEqual(cli.main(["prompt"]), 0)
+            self.assertIn(message, output.getvalue().splitlines())
 
     def test_missing_desktop_keeps_the_manual_step_in_status(self):
         plan = self.lap / "plan.json"
@@ -285,9 +267,8 @@ class MakeTest(unittest.TestCase):
         with (mock.patch.object(cli, "RESULTS", state), mock.patch.object(cli, "lap_dir", return_value=self.lap),
               mock.patch.object(cli, "laps", return_value=[self.lap]), mock.patch.object(cli, "running_lap", return_value=LAP),
               mock.patch.object(cli.os, "geteuid", return_value=1000), mock.patch.dict(os.environ, PATH=""),
-              mock.patch("sys.stderr", new=io.StringIO()) as errors, redirect_stdout(io.StringIO())):
-            self.assertEqual(cli.main(["prompt", "--message", "Check the speakers."]), 1)
-            self.assertIn("testlap status", errors.getvalue())
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(cli.main(["prompt", "--message", "Check the speakers."]), 0)
             with redirect_stdout(io.StringIO()) as output:
                 cli.status(None)
             self.assertIn("Check the speakers.", output.getvalue())

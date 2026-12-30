@@ -42,7 +42,8 @@ If `gh` isn't signed in, use `gh auth login`. For a local Git commit, [skip GitH
 After a restart, continue your agent session as usual. The [Testlap skill](skills/testlap/SKILL.md) tells the
 agent to run `bin/testlap resume` first, inspect the kernel, results and logs, and ask only for the next physical
 action or confirmation. Testlap doesn't start agents, send messages or depend on a particular terminal.
-The desktop checklist and commands below also work without an agent.
+The agent gives you one action at a time and ready-to-paste commands when needed. Testlap never opens
+windows or sends notifications automatically. The terminal commands below also work without an agent.
 
 `bin/testlap resume --json` gives any agent the same handoff. On a ready interactive boot,
 `bin/testlap resume --note 'Both displays returned after one replug.'` saves an observation for this run.
@@ -89,7 +90,7 @@ bin/testlap plan 'FIRST=Control' 'SECOND=Reconnect fix'
 
 **A plan is a checklist, not an automatic boot queue.** `bin/testlap plan` shows the current step, the next
 restart and what each test needs. `bin/testlap plan --show` opens the same guide on the desktop. After each
-lap the Mac returns to your normal kernel. Sign in there to see which command to run next. A completed boot
+lap the Mac returns to your normal kernel. Continue with your agent there or run `bin/testlap plan`. A completed boot
 is not a hardware pass. `bin/testlap plan --clear` forgets the list without cancelling an armed boot.
 
 ### 2. Save your work and start the lap
@@ -108,9 +109,9 @@ If prompted, unlock your disk promptly on the trial boot. You have about three m
 
 - **Automatic:** No sign-in needed. Leave the Mac alone. Checks may briefly put it to sleep or turn Bluetooth
   off and on. By default they get up to five minutes after startup. The Mac then restarts into your normal kernel.
-- **With `--stay`:** Sign in and **wait for “Ready for manual testing”**. The boot plan opens at desktop
-  sign-in (XDG autostart, GTK 4 and Python GObject). Until it says ready the Mac may restart automatically.
-  Without GTK, Testlap tries `notify-send` when ready. Without a desktop prompt, use `bin/testlap status`.
+- **With `--stay`:** Sign in and return to your agent. It checks readiness before asking you to act.
+  On your own, use `bin/testlap status` and wait for **ready for manual testing**. Until then the Mac may
+  restart automatically. The optional `bin/testlap plan --show` window requires GTK 4 and Python GObject.
   Once ready, perform the requested test, write down what happened and restart normally when you're done.
 
 ### If the screen stays black
