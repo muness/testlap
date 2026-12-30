@@ -27,6 +27,7 @@ normal system and reports. One boot of one build is a *lap*.
 | `testlap/source.py` | Pull request to exact commit; download a CI build or build locally |
 | `testlap/bundle.py` | Trial boot image, manifest, everything root will install |
 | `testlap/report.py` | Result text and hardware row |
+| `testlap/promotion.py` | Verify a final interactive lap and export its daily candidate as the calling user |
 | `testlap/checks/` | One module per check |
 | `root/testlap-root` | One authorization to stage and arm a queue; cancel and remove |
 | `root/testlap-boot` | Runs on the trial boot: return, checks, reboot |
@@ -74,8 +75,27 @@ older manifests without `source.fast` count as broad builds.
      "normal": {"release": "…", "cmdline": "…"},
      "trial_path": "m1n1/testlap.bin"}
 
-`detect()` adds a few more keys, such as `loader.takes_trials`: whether Aura's first stage reads `aura-try` (1.0.0b4 or
-later, or this Mac has already started from a trial).
+`loader.takes_trials` accepts a trial-capable Aura first stage or a running `aurora,trial`.
+A pre-Aura first stage can instead load an intermediate Aura reader. The machine's boot manager
+must identify that reader in `/etc/testlap/chainloader.json`. Testlap reads this file; it never
+creates it or infers the boot chain from the board or a second-stage version. The file and its
+`/etc/testlap` directory must be root-owned and not writable by group or others. Schema 1 has
+exactly these fields (replace the placeholders with the installed values):
+
+    {"schema": 1, "esp": "<partuuid>", "selector": "m1n1/boot.bin",
+     "selector_sha256": "<64 lowercase hex>", "flag": "aurora,example-selector",
+     "fallback": "m1n1/example-stock.bin", "fallback_sha256": "<64 lowercase hex>"}
+
+`esp` is the mounted internal EFI partition's lowercase PARTUUID. Both paths are relative to
+that partition, without links or traversal. They must differ from each other and the trial path
+even ignoring case. The `aurora,` flag must read `1` under `/proc/device-tree/chosen`. Both hashes
+cover the **entire** files, including the selector's required final two lines (each LF-terminated):
+
+    chosen.<flag>=1
+    chainload=<esp>;<fallback>
+
+The boot manager must update the pins when either image changes. Missing, unreadable, malformed
+or mismatched evidence cannot establish one-time boot support.
 
 `trial_path` can be set by hand with `testlap onboard --trial-path`. It is needed on a Mac whose own boot menu only
 recognises certain trial names.
@@ -113,6 +133,10 @@ negative. A missed boot, interrupted check or mismatched identity must not advan
 For a hands-on lap, the watchdog hands off first. The installing user can then acknowledge the next
 approved ID with `testlap next`. That acknowledgement doesn't select a kernel or restart the machine.
 The root-owned queue, checked installation and actual boot determine the only permitted successor.
+For a new batch from a completed manual trial, Testlap keeps the original boot profile but verifies the
+health baseline against the kernel running when the first trial was armed, not the version seen during
+onboarding. Each successor carries that release in its boot receipt. For older receipts where the baseline
+differs from the profile, the kernel journal for the exact arming boot must confirm the baseline.
 Boot services never run a command from the user plan. Each successor still uses Aura's one-shot marker.
 
 ## lap.json
@@ -153,9 +177,29 @@ normal kernel before the lap, or None). Checks find devices by driver, class or 
 
 plus `kernel.log`, `kernel-new-errors.txt` and `failed-units.txt`.
 
+## Promotion
+
+Only `promote` invokes an explicitly named external manager. It never runs the manager as root:
+`MANAGER --candidate DIR --name NAME [--check]`. `--check` may prepare files but must not change the boot
+setup. The private directory lasts only for the call. It contains `daily.efi` (same PE sections except
+`.cmdline`), `cmdline`, `board.dtb`, `aura.bin` and `promotion.json`. Schema 1 names `lap`, `commit`,
+`release`, `board`, `boot_id` and SHA-256 digests `manifest`, `trial_uki`, `stage2` (trial), `image`
+(kernel), `dtb`, `uki` (daily) and `cmdline` (daily). The actual checks are reported, not reclassified.
+
+The manager owns authorization, loader configuration, safe fallback and first-boot verification.
+Before switching, hold the same exclusive `/var/lib` directory lock as `testlap-root`. Revalidate
+the running handoff, restored marker, installed manifest and artifacts against root-owned state.
+Treat the candidate as untrusted data. Verify the daily image and preserve the running modules.
+Atomically publish a root-owned `/var/lib/testlap/LAP/promoted.json` with `schema`, `release`, `commit`,
+`manifest` and `uki` from the verified export before making it selectable. Keep the receipt until
+the manager has retired all uses of the release under that lock. A retained release cannot be
+overwritten, armed or removed by Testlap. A normal boot can have the same release as a lap;
+only the trial carries `chosen.testlap,lap`.
+
 ## Known limits
 
-- Promotion, rehearsal in an emulator, and boot loader, U-Boot and graphics changes are not there yet.
+- No bundled daily boot manager. Promotion currently needs a plain Aura payload without extra loader settings.
+- Rehearsal in an emulator and trials of boot loader, U-Boot or graphics changes are not there yet.
 - mkinitcpio is the only initramfs tool supported.
 - Device tree overlays that a distribution adds to its normal boot image are not applied to the lap's device tree.
 - If the power fails after Linux has started but before the first note is saved, the lap is reported as never reaching

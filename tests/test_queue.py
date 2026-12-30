@@ -1,6 +1,7 @@
 """Exercise the unprivileged entry point and the real installers against a fake Mac."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import socket
@@ -102,11 +103,12 @@ class Queue(RootTest):
         self.assertEqual(self.starts, 4)
         self.assertEqual(BOOT.restart.call_count, 3)
 
-    def manual_end(self):
+    def manual_end(self, release=NORMAL):
         self.add(THIRD)
+        self.mac.put('proc/sys/kernel/osrelease', release + '\n')
         path = self.lap_dir / 'bundle/lap.json'
         common.write_json(path, {**common.read_json(path), 'stay': True})
-        checks.baseline.return_value = {'health': {'release': NORMAL, 'origin': 'daily'}}
+        checks.baseline.return_value = {'health': {'release': release, 'origin': 'daily'}}
         self.assertEqual(cli.main(['plan', LAP]), 0)
         self.assertEqual(cli.main(['run']), 0, self.errors.getvalue())
         self.assertTrue(self.start())
@@ -152,6 +154,74 @@ class Queue(RootTest):
         self.assertFalse(self.start())
         self.assertEqual(self.starts, 4)
         self.assertEqual(BOOT.restart.call_count, 2)
+
+    def test_fallback_baseline_survives_a_new_batch_without_a_daily_login(self):
+        self.manual_end('7.3-fallback')
+        self.assertEqual(cli.main(['run', SECOND]), 0, self.errors.getvalue())
+        self.assertEqual(self.marker(), ARMED)
+        self.enter(SECOND)
+        with self.member(SECOND):
+            self.boot('lap')
+        self.enter(THIRD)
+        self.assertEqual(common.read_json(self.states / THIRD / 'returned.json')['baseline_release'], '7.3-fallback')
+        self.assertEqual(common.read_json(self.states / THIRD / 'baseline.json')['health']['release'], '7.3-fallback')
+
+    def test_promoted_daily_release_survives_manual_handoff_with_old_profile(self):
+        daily = '7.4.0-testlap-rev-abcdef01'
+        self.mac.put('var/lib/testlap/rev-abcdef01/promoted.json', json.dumps({
+            'schema': 1, 'release': daily, 'commit': 'abcdef01' + '0' * 32, 'manifest': 'a' * 64, 'uki': 'b' * 64}))
+        self.manual_end(daily)
+        self.assertEqual(cli.main(['run', SECOND]), 0, self.errors.getvalue())
+        self.assertEqual(common.read_json(self.states / SECOND / 'pending.json')['baseline_release'], daily)
+        self.assertEqual(common.read_json(self.states / SECOND / 'baseline.json')['health']['release'], daily)
+
+    def test_queue_cannot_reinstall_daily_even_with_missing_module_tree(self):
+        self.mac.put('var/lib/testlap/rev-abcdef01/promoted.json', json.dumps({
+            'schema': 1, 'release': RELEASE, 'commit': 'abcdef01' + '0' * 32, 'manifest': 'a' * 64, 'uki': 'b' * 64}))
+        self.assertEqual(cli.main(['run']), 1)
+        self.assertIn('was promoted by', self.errors.getvalue())
+        self.assertIsNone(self.marker())
+        self.assertFalse((self.root / 'usr/lib/modules' / RELEASE).exists())
+        self.assertFalse((self.states / SECOND).exists())
+
+    def test_legacy_fallback_needs_specific_kernel_journal_proof(self):
+        self.manual_end()
+        source = self.states / LAP
+        receipt = common.read_json(source / 'returned.json')
+        receipt.pop('baseline_release')
+        receipt['boot_id'] = '12345678-1234-1234-1234-123456789abc'
+        common.write_json(source / 'returned.json', receipt)
+        common.write_json(source / 'baseline.json', {'health': {'release': '7.3-fallback'}})
+        for output in ('', 'Linux version 7.3-other (test)', 'Linux version 7.3-fallback (test)\\nLinux version other (test)'):
+            self.script('journalctl', f'#!/bin/sh\nprintf "{output}\\n"\n')
+            self.assertEqual(cli.main(['run', SECOND]), 1)
+            self.assertIsNone(self.marker())
+            self.assertFalse((self.states / SECOND).exists())
+        self.script('journalctl', '''#!/bin/sh
+case "$*" in
+  *"_BOOT_ID=12345678123412341234123456789abc _TRANSPORT=kernel"*) echo 'Linux version 7.3-fallback (test)' ;;
+  *) exit 1 ;;
+esac
+''')
+        self.assertEqual(cli.main(['run', SECOND]), 0, self.errors.getvalue())
+        self.assertEqual(common.read_json(self.states / SECOND / 'pending.json')['baseline_release'], '7.3-fallback')
+        self.assertEqual(self.marker(), ARMED)
+
+    def test_mismatched_receipt_or_changed_boot_profile_never_arms(self):
+        self.manual_end()
+        path = self.states / LAP / 'returned.json'
+        receipt = common.read_json(path)
+        common.write_json(path, {**receipt, 'baseline_release': 'different'})
+        self.assertEqual(cli.main(['run', SECOND]), 1)
+        self.assertIsNone(self.marker())
+        self.assertFalse((self.states / SECOND).exists())
+        common.write_json(path, receipt)
+        path = common.lap_dir(SECOND) / 'bundle/lap.json'
+        manifest = common.read_json(path)
+        manifest['machine']['normal']['cmdline'] += ' changed'
+        common.write_json(path, manifest)
+        self.assertEqual(cli.main(['run', SECOND]), 1)
+        self.assertIsNone(self.marker())
 
     def test_new_batch_cannot_use_stale_proof_or_replace_an_expected_successor(self):
         self.manual_end()

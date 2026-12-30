@@ -193,11 +193,25 @@ while the screen is black. A useful observation would be:
 Review logs for private information before sharing excerpts. If there's no result, include the lap name,
 which screen you reached and how you got back to your normal system.
 
-When you're finished, remove the installed trial kernel. Testlap keeps the results.
+When you're finished, remove the installed trial kernel unless you promoted it. Testlap keeps the results.
 
 ```sh
 bin/testlap remove LAP
 ```
+
+## Keep a tested kernel as the default
+
+This is optional and separate from a trial. It requires a [compatible boot manager](docs/design.md#promotion)
+that you trust to install a daily configuration and keep a fallback. Testlap doesn't choose a loader or
+edit your boot menu. From the final running `--stay` lap, use the manager's absolute path and a new name:
+
+```sh
+bin/testlap promote LAP --manager "$MANAGER" --name "$NAME" --check
+```
+
+Review the result. To change the default, repeat without `--check`. The daily image keeps the tested
+kernel and initramfs but uses the normal command line, not the trial watchdog. This does not reboot.
+Use the manager to verify the first ordinary boot and to retire the configuration before removing the lap.
 
 ## Build a local commit
 

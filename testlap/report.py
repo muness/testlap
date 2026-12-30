@@ -95,7 +95,7 @@ def text(result, lap):
     return "\n".join(lines)
 
 
-def row(result, lap):
+def row(result, lap, baseline_release=None):
     """The Markdown comment. Free text goes through public(); everything else is chosen field by field."""
     status, reason = verdict(result, lap)
     source, machine = lap["source"], lap["machine"]
@@ -114,7 +114,7 @@ def row(result, lap):
         built += f" ([run]({source['run_url']}))"
     lines += ["", "<details><summary>Setup</summary>", "",
               f"- Kernel `{public(lap['release'])}`, built {built} from exactly this commit, with nothing added.",
-              f"- Compared with the Mac's normal kernel, `{public(machine['normal']['release'])}`.",
+              f"- Baseline kernel: `{public(baseline_release or 'not recorded')}`.",
               f"- Firmware {machine.get('os_firmware') or 'unknown'}, "
               f"system firmware {machine.get('system_firmware') or 'unknown'}, "
               f"Aura {machine.get('loader', {}).get('stage2_version') or 'unknown'}."]
@@ -126,7 +126,7 @@ def row(result, lap):
 
 
 def mac(machine):
-    """J414c (T6021, MacBook Pro (…)), from the device tree's names."""
+    """Format the board, SoC and model from the device tree."""
     board, soc = (machine[k].split(",")[-1] for k in ("board", "soc"))
     return f"{board[:1].upper()}{board[1:]} ({soc.upper()}, {machine['model'].removeprefix('Apple ')})"
 

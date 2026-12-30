@@ -1,6 +1,6 @@
 ---
 name: testlap
-description: Lead Aurora Linux kernel trials on Apple silicon, including resuming after a reboot, interpreting “back” during a trial, checking hardware, or preparing a hardware row.
+description: Lead Aurora Linux kernel trials on Apple silicon, resume after a reboot or “back”, check hardware, prepare a hardware row, or promote a tested boot configuration through the owner's boot manager.
 ---
 
 # Testlap
@@ -61,6 +61,22 @@ Session restoration belongs to the agent. Resume **this conversation**, not a ne
 If the agent cannot reliably resume this exact session, wait for “back”. On Omarchy check
 `omarchy agent resume status --json` first. Never overwrite or duplicate a restore. A prompt alone
 does not select a session; use `--session` only with a known resumable ID and the matching agent.
+
+## Promote a tested boot configuration
+
+Only on an explicit request to change the default. A successful test, a sign-in or `--stay` is not permission.
+
+1. Run `testlap resume --json` and `testlap report LAP`. Require the final live `--stay` handoff, no
+   pending boot, and the requested commit. Separate automatic findings from the tester's observations.
+2. Identify the owner's trusted promotion executable and configuration name from the machine's boot
+   setup. If no compatible manager is installed, stop. Never infer a boot layout from a board name.
+3. Run `testlap promote LAP --manager "$MANAGER" --name "$NAME" --check` as the user. Confirm the
+   kernel and initramfs are preserved, trial watchdog and boot markers are absent from the daily
+   configuration, and the manager has a known-good fallback. Never make a one-shot entry the default.
+4. Run the same command without `--check` for the manager's system authorization. Verify the installed
+   selection, fallback and module retention. Do not remove or rearm the retained lap. Don't restart
+   without permission. On the first normal start verify the manager's acknowledgement and the absence
+   of `testlap,lap` in the live device tree. The release string alone cannot identify a trial.
 
 ## When the run is for an Aurora Linux PR
 

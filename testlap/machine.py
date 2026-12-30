@@ -1,7 +1,10 @@
 """The Mac's profile: found once by `testlap onboard`, without root, and used by everything after it."""
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
+import stat
 
 from . import bundle
 from .common import Refuse, read_json, require, state_dir, write_json
@@ -136,6 +139,72 @@ def _takes_trials(chosen):
     return tuple(map(int, found.group(1, 2, 3))) > (1, 0, 0) or found[4] is None or int(found[4]) >= 4
 
 
+def _chain_fields(pairs):
+    """Reject duplicate or unexpected pins instead of silently using the last value."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs) or fields.keys() != {
+            "schema", "esp", "selector", "selector_sha256", "flag", "fallback", "fallback_sha256"}:
+        raise ValueError("Invalid chainloader fields")
+    return fields
+
+
+def _plain_file(path):
+    return os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+
+
+def _pinned_image(base, name, digest, suffix=b""):
+    """Check the suffix and full digest on the same open image, never a link."""
+    path = base
+    for part in name.split("/"):
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", part) or part.endswith("."):
+            return False
+        path /= part
+        if path.is_symlink():
+            return False
+    with _plain_file(path) as image:
+        info = os.fstat(image.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= len(suffix):
+            return False
+        if suffix:
+            image.seek(-len(suffix), os.SEEK_END)
+            if image.read() != suffix:
+                return False
+            image.seek(0)
+        return hashlib.file_digest(image, "sha256").hexdigest() == digest
+
+
+def _chained_reader(root, chosen, esp, trial_path):
+    """The boot manager, not a board name or stage-two version, identifies the reader."""
+    if not esp or not esp["internal"]:
+        return False
+    path = root / "etc/testlap/chainloader.json"
+    owner = 0 if root == Path("/") else os.geteuid()
+    try:
+        folder = path.parent.lstat()
+        if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != owner or folder.st_mode & 0o022:
+            return False
+        with _plain_file(path) as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022:
+                return False
+            pins = json.load(source, object_pairs_hook=_chain_fields)
+        if not isinstance(pins, dict) or type(pins["schema"]) is not int or pins["schema"] != 1:
+            return False
+        if not all(isinstance(v, str) for k, v in pins.items() if k != "schema"):
+            return False
+        flag, selector, fallback = pins["flag"], pins["selector"], pins["fallback"]
+        if (pins["esp"] != esp["partuuid"] or not re.fullmatch(r"aurora,[A-Za-z0-9][A-Za-z0-9._-]*", flag)
+                or len({selector.lower(), fallback.lower(), trial_path.lower(), "aura-try"}) != 4
+                or chosen(flag) != "1"):
+            return False
+        base = root / esp["mount"][1:]
+        config = f"chosen.{flag}=1\nchainload={esp['partuuid']};{fallback}\n".encode()
+        return (_pinned_image(base, selector, pins["selector_sha256"], config)
+                and _pinned_image(base, fallback, pins["fallback_sha256"]))
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def _uboot_problem(root, path, partnum):
     if not path:
         return None
@@ -190,7 +259,7 @@ def detect(root=Path("/"), trial_path=None, aura=None, uboot=None):
             "stage1_version": (chosen("aura,stage1-version") or chosen("aurora,aura-stage1-version")
                                or chosen("asahi,m1n1-stage1-version")),
             "stage2_version": chosen("aurora,aura-stage2-version") or chosen("asahi,m1n1-stage2-version"),
-            "takes_trials": _takes_trials(chosen),
+            "takes_trials": _takes_trials(chosen) or _chained_reader(root, chosen, esp, trial_path or TRIAL_PATH),
             "uboot_problem": _uboot_problem(root, uboot, boot["partnum"] if boot else 1),
             "config_lines": _config_lines(root, config)},
         "normal": {"release": _text(root / "proc/sys/kernel/osrelease"),
@@ -234,9 +303,9 @@ def installation_problems(profile, running):
                            "or name the file with --uboot.")
     check(not loader["uboot_problem"], loader["uboot_problem"])
     check(loader["takes_trials"],
-          f"Aura's first stage on this Mac ({loader['stage1_version'] or 'version unknown'}) cannot try a boot image "
-          "once and go back. That needs Aura 1.0.0b4 or later as the first stage. "
-          "Updating the Aura package does not change the first stage; the Aura installer does.")
+          f"Testlap cannot verify one-time boots on this Mac (first stage: {loader['stage1_version'] or 'version unknown'}). "
+          "Use Aura 1.0.0b4 or later as the first stage, or have your boot manager check "
+          "/etc/testlap/chainloader.json and the images on the EFI partition.")
     if not esp:
         found.append("The EFI partition this Mac starts from is not mounted. Mount it (usually at /boot/efi) "
                      "and try again.")

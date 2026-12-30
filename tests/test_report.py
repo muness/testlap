@@ -24,7 +24,7 @@ def lap(*names):
     return {"checks": list(names), "release": "7.4.0-testlap-df26a0fe",
             "source": {"repo": "aurora-silicon/linux", "pr": 7648, "commit": COMMIT, "title": "It works, tested", "origin": "ci",
                        "run_url": "https://github.com/aurora-silicon/linux/actions/runs/1"},
-            "machine": {"model": "Apple MacBook Pro (14-inch, M2 Max, 2023)", "board": "apple,j414c", "soc": "apple,t6021",
+            "machine": {"model": "Apple MacBook Pro (Test Model)", "board": "apple,j999x", "soc": "apple,t6099",
                         "os_firmware": "13.5", "system_firmware": "14.1", "loader": {"stage2_version": "1.0.0b18"},
                         "normal": {"release": "7.3.1-aurora", "cmdline":
                                    "root=UUID=0a1b2c3d-1111-2222-3333-444455556666 rw ip=10.1.2.3 systemd.hostname=wren zswap.enabled=0"}}}
@@ -53,10 +53,15 @@ class Report(unittest.TestCase):
         done = result(HEALTH, BLUETOOTH)
         row = report.row(done, BOTH)
         self.assertTrue(bot_counts(row), row)
-        self.assertTrue(row.startswith("**Hardware row:** J414c (T6021, MacBook Pro (14-inch, M2 Max, 2023)) at `df26a0fe831a`: **passed**"))
+        self.assertTrue(row.startswith("**Hardware row:** J999x (T6099, MacBook Pro (Test Model)) at `df26a0fe831a`: **passed**"))
         self.assertIn("- Title of bluetooth_sleep: a connected device.", row)
         self.assertTrue(report.text(done, BOTH).startswith("PASSED: #7648"))
         self.assertIn("a connected device", report.text(done, BOTH))
+
+    def test_row_names_the_measured_baseline_not_the_onboarding_kernel(self):
+        row = report.row(result(HEALTH, BLUETOOTH), BOTH, '7.3-fallback')
+        self.assertIn('7.3-fallback', row)
+        self.assertNotIn(BOTH['machine']['normal']['release'], row)
 
     def test_anything_but_a_clear_pass_is_never_counted(self):
         bad = {

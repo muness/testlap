@@ -341,6 +341,54 @@ class Refusals(RootTest):
         self.refused("is running", "remove", LAP)
         self.assertTrue((self.root / "usr/lib/modules" / RELEASE).exists())
 
+    def promote(self, lap=LAP, release=RELEASE):
+        note = json.loads((self.root / "var/lib/testlap" / LAP / "install.json").read_text())
+        self.mac.put(f"var/lib/testlap/{lap}/promoted.json", json.dumps({
+            "schema": 1, "release": release, "commit": COMMIT, "manifest": note["manifest"], "uki": note["uki"]}))
+
+    def test_completed_lap_adopted_as_daily_survives_removal_and_install_recovery(self):
+        self.install()
+        self.done("arm", LAP)
+        self.assertTrue(self.start())
+        self.boot("return")
+        self.assertFalse(self.start())  # running a different kernel, onboarding profile still says NORMAL
+        self.promote()
+        before = tree(self.root)
+        self.refused("was promoted", "remove", LAP)
+        self.assertEqual(tree(self.root), before)
+
+        note = self.root / "var/lib/testlap" / LAP / "install.json"
+        note.write_text(json.dumps({**json.loads(note.read_bytes()), "complete": False}))
+        before = tree(self.root)
+        self.refused("was promoted", "install", LAP, "--bundle", self.lap_dir / "bundle", "--manifest", self.digest)
+        self.assertEqual(tree(self.root), before)
+
+    def test_cancel_restores_marker_but_cannot_delete_retained_modules(self):
+        self.install()
+        self.done("arm", LAP)
+        self.promote("rev-23456789")
+        self.done("cancel", LAP)
+        self.assert_put_back(None)
+        modules = self.root / "usr/lib/modules" / RELEASE
+        for folder in (modules, modules.parent / ".old" / RELEASE):
+            if folder != modules:
+                folder.parent.mkdir()
+                modules.rename(folder)
+            before = tree(self.root)
+            self.refused("was promoted by", "remove", LAP)
+            self.assertEqual(tree(self.root), before)
+        self.promote("rev-23456789", RELEASE + "-other")
+        self.done("remove", LAP)
+        self.assertFalse(folder.exists())
+
+    def test_arm_and_remove_fail_closed_on_corrupt_promotion_receipt(self):
+        self.install()
+        self.mac.put(f"var/lib/testlap/{LAP}/promoted.json", "{")
+        before = tree(self.root)
+        self.refused("was promoted", "arm", LAP)
+        self.refused("was promoted", "remove", LAP)
+        self.assertEqual(tree(self.root), before)
+
     def bad_bundle(self, reason, digest=None):
         self.refused(reason, "install", LAP, "--bundle", self.lap_dir / "bundle", "--manifest", digest or self.digest)
         self.assert_no_trace()

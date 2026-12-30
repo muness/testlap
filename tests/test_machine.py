@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -161,6 +163,108 @@ class MachineTest(unittest.TestCase):
         # A Mac that started from a trial has shown that it can.
         self.mac.put("proc/device-tree/chosen/aurora,trial", "m1n1/mine.bin\0")
         self.assertEqual(machine.problems(self.detect()), [])
+
+    def chain(self, selector="m1n1/boot.bin", fallback="m1n1/example-stock.bin", flag="aurora,example-selector"):
+        self.mac.put("proc/device-tree/chosen/aurora,aura-stage1-version", "v1.6.1-dirty\0")
+        self.mac.put("proc/device-tree/chosen/" + flag, "1\0")
+        image = f"reader\nchosen.{flag}=1\nchainload={ESP};{fallback}\n".encode()
+        self.mac.put("boot/efi/" + selector, image)
+        self.mac.put("boot/efi/" + fallback, b"daily")
+        pins = {"schema": 1, "esp": ESP, "flag": flag, "selector": selector, "fallback": fallback,
+                "selector_sha256": hashlib.sha256(image).hexdigest(),
+                "fallback_sha256": hashlib.sha256(b"daily").hexdigest()}
+        self.descriptor = self.mac.root / "etc/testlap/chainloader.json"
+        self.mac.put(self.descriptor, json.dumps(pins))
+        self.descriptor.parent.chmod(0o755)
+        self.descriptor.chmod(0o644)
+        return pins
+
+    def test_stock_stage_needs_owner_pins_and_a_live_flag_on_this_esp(self):
+        pins = self.chain()
+        self.assertEqual(machine.problems(self.detect()), [])
+        self.descriptor.unlink()
+        self.assertFalse(self.detect()["loader"]["takes_trials"])
+        self.mac.put(self.descriptor, json.dumps({**pins, "esp": BOOT}))
+        self.descriptor.chmod(0o644)
+        self.assertFalse(self.detect()["loader"]["takes_trials"])
+        self.mac.put(self.descriptor, json.dumps(pins))
+        flag = self.mac.root / "proc/device-tree/chosen" / pins["flag"]
+        flag.unlink()
+        self.assertFalse(self.detect()["loader"]["takes_trials"])
+        self.mac.put(flag, "0\0")
+        self.assertFalse(self.detect()["loader"]["takes_trials"])
+
+    def test_only_a_protected_regular_descriptor_is_trusted(self):
+        self.chain()
+        for mode in (0o664, 0o646):
+            self.descriptor.chmod(mode)
+            self.assertFalse(self.detect()["loader"]["takes_trials"])
+        self.descriptor.chmod(0o644)
+        other_owner = mock.Mock(st_uid=os.geteuid() + 1, st_mode=self.descriptor.stat().st_mode)
+        with mock.patch("os.fstat", return_value=other_owner):
+            self.assertFalse(self.detect()["loader"]["takes_trials"])
+        self.descriptor.parent.chmod(0o775)
+        self.assertFalse(self.detect()["loader"]["takes_trials"])
+        self.descriptor.parent.chmod(0o755)
+        moved = self.descriptor.rename(self.descriptor.with_suffix(".other"))
+        self.descriptor.symlink_to(moved)
+        self.assertFalse(self.detect()["loader"]["takes_trials"])
+
+    def test_invalid_descriptors_fail_closed_without_overriding_direct_evidence(self):
+        pins = self.chain()
+        for bad in ("{", b"\xff", "[]", "null", "{}", '{"schema":1,' + json.dumps(pins)[1:],
+                    json.dumps({**pins, "extra": 1}), json.dumps({**pins, "schema": True}),
+                    json.dumps({**pins, "schema": 2}), json.dumps({**pins, "flag": []}),
+                    json.dumps({**pins, "selector_sha256": pins["selector_sha256"].upper()})):
+            self.mac.put(self.descriptor, bad)
+            self.assertFalse(self.detect()["loader"]["takes_trials"], bad)
+        self.mac.put("proc/device-tree/chosen/aurora,trial", "some/trial.bin\0")
+        self.assertTrue(self.detect()["loader"]["takes_trials"])
+        (self.mac.root / "proc/device-tree/chosen/aurora,trial").unlink()
+        self.mac.put("proc/device-tree/chosen/aurora,aura-stage1-version", "1.0.0b12\0")
+        self.assertTrue(self.detect()["loader"]["takes_trials"])
+
+    def test_chain_paths_are_portable_separate_and_confined_to_the_esp(self):
+        pins = self.chain("loader/first.bin", "daily/start.bin", "aurora,portable")
+        self.assertEqual(machine.problems(self.detect()), [])
+        for name in (pins["selector"], pins["fallback"]):
+            self.assertFalse(self.detect(trial_path=name.upper())["loader"]["takes_trials"])
+        for selector in ("../efi/loader/first.bin", "loader/./first.bin", "loader//first.bin"):
+            self.mac.put(self.descriptor, json.dumps({**pins, "selector": selector}))
+            self.assertFalse(self.detect()["loader"]["takes_trials"], selector)
+        self.mac.put(self.descriptor, json.dumps(pins))
+        image = self.mac.root / "boot/efi" / pins["selector"]
+        moved = image.rename(self.mac.root / "outside.bin")
+        image.symlink_to(moved)
+        self.assertFalse(self.detect()["loader"]["takes_trials"])
+        for changes in ({"fallback": "m1n1/../daily/start.bin"}, {"fallback": "daily/bad;name"},
+                        {"flag": "aurora,bad/name"}, {"flag": "aurora,bad\nchosen.other"}):
+            self.chain(**changes)
+            self.assertFalse(self.detect()["loader"]["takes_trials"], changes)
+
+    def test_both_complete_images_must_match_the_pins(self):
+        pins = self.chain()
+        for name in (pins["selector"], pins["fallback"]):
+            path = self.mac.root / "boot/efi" / name
+            good = path.read_bytes()
+            path.unlink()
+            self.assertFalse(self.detect()["loader"]["takes_trials"])
+            path.write_bytes(b"X" + good[1:])
+            self.assertFalse(self.detect()["loader"]["takes_trials"])
+            path.write_bytes(good)
+        path.write_bytes(b"")
+        self.mac.put(self.descriptor, json.dumps({**pins, "fallback_sha256": hashlib.sha256(b"").hexdigest()}))
+        self.assertFalse(self.detect()["loader"]["takes_trials"])
+
+    def test_even_a_pinned_selector_must_end_in_the_exact_chainload(self):
+        pins = self.chain()
+        path = self.mac.root / "boot/efi" / pins["selector"]
+        good = path.read_bytes()
+        for bad in (good + b"x", good[:-1], good.replace(ESP.encode(), BOOT.encode()),
+                    good.replace(b"=1\n", b"=0\n"), good.replace(b"example-stock", b"some-other")):
+            path.write_bytes(bad)
+            self.mac.put(self.descriptor, json.dumps({**pins, "selector_sha256": hashlib.sha256(bad).hexdigest()}))
+            self.assertFalse(self.detect()["loader"]["takes_trials"], bad)
 
     def test_missing_files_and_tools(self):
         for path, words in (("usr/lib/asahi-boot/m1n1.bin", "Aura's boot file"), ("usr/lib/asahi-boot/u-boot-nodtb.bin", "U-Boot file"),

@@ -52,6 +52,7 @@ class Paths:
         self.lib = ROOT / "usr/local/lib/testlap" / lap_id
         self.state = ROOT / "var/lib/testlap" / lap_id
         self.note = self.state / "install.json"     # first thing written and last thing removed
+        self.promoted = self.state / "promoted.json"
         self.queue = self.state / "queue.json"
         self.results = self.state / "results"
         self.uki = ROOT / f"boot/testlap-{lap_id}.efi"
@@ -262,6 +263,7 @@ def detect(machine, profile):
 
 
 def install(paths, source, manifest, running=None):
+    _protect_lap(paths)
     require((text("proc/device-tree/chosen/testlap,lap") or None) == running and paths.id != running,
             "The running trial cannot be replaced. Use a completed manual handoff or return to normal.")
     note = paths.read_note()
@@ -331,6 +333,41 @@ def install_files(paths, source, manifest, note, group, running):
     write_json(paths.note, note)
 
 
+def _has_receipt(path):
+    try:
+        path.lstat()  # even a broken link is a reason not to delete this lap
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _protect_lap(paths):
+    """Managers publish receipts under the same /var/lib lock, before changing the default."""
+    require(not _has_receipt(paths.promoted),
+            f"{paths.id} was promoted. Its boot manager must release it before Testlap can reuse or remove it.")
+
+
+def _trial_modules(paths, release):
+    _protect_lap(paths)
+    require(isinstance(release, str), "Missing kernel release.")
+    modules = paths.modules(release)
+    require(text("proc/sys/kernel/osrelease") != release, f"The kernel {release} is running.")
+    # Different lap IDs can share a module directory. Never infer ownership from
+    # an old onboarding profile or from the currently booted kernel alone.
+    for state in paths.state.parent.iterdir():
+        if not LAP_ID.fullmatch(state.name):
+            continue
+        receipt = state / "promoted.json"
+        if _has_receipt(receipt):
+            record = json.loads(read_small(receipt))
+            retained = record.get("release") if isinstance(record, dict) else None
+            require(isinstance(retained, str) and retained and record.get("schema") == 1,
+                    f"Cannot identify the promoted kernel in {receipt}.")
+            require(paths.modules(retained) != modules,
+                    f"{release} was promoted by {state.name}. Testlap leaves it alone.")
+    return modules
+
+
 def make_kernel(paths, lap, note, copy, work, running):
     release = lap["release"]
     with package(paths) as (bundle, machine):
@@ -343,12 +380,12 @@ def make_kernel(paths, lap, note, copy, work, running):
             problems = machine.problems(found)
         require(not problems, " ".join(problems))
 
-        modules = paths.modules(release)
+        modules = _trial_modules(paths, release)
         require(not modules.exists(), f"A kernel called {release} is already installed. Testlap leaves it alone.")
         shutil.rmtree(paths.unpacked, ignore_errors=True)
         unpack_modules(copy / "modules.tar.zst", release, paths.unpacked)
         os.sync()
-        note["release"] = release    # from here on the module folder is ours to remove
+        note["release"] = release    # cleanup must recheck ownership before deleting it
         write_json(paths.note, note)
         os.rename(paths.unpacked, modules)
         program("depmod", release)
@@ -415,8 +452,9 @@ def preflight(paths, lap, note, machine, running):
     trial_path = machine.check_trial_path(lap["machine"]["trial_path"])
     require(found["running_lap"] == running, "The running lap changed. Wait until your normal system has restarted.")
     require(found["loader"]["takes_trials"], "This Mac's Aura cannot try a boot image once and go back.")
+    modules = _trial_modules(paths, lap["release"])
     require(paths.uki.is_file() and digest(paths.uki) == note["uki"]
-            and (paths.modules(lap["release"]) / "modules.dep").is_file(),
+            and (modules / "modules.dep").is_file(),
             f"The test kernel is damaged. Run: testlap remove {paths.id}, then testlap run {paths.id}")
 
     boot = boot_part(paths)
@@ -449,6 +487,11 @@ def arm(paths, baseline=None, *, link=None, running=None, returned=None, deadlin
         if returned is not None:
             require(pending["esp"] == returned["esp"] and pending["marker"] == returned["marker"],
                     "The normal boot marker is no longer in place.")
+            if "baseline_release" in returned:
+                pending["baseline_release"] = returned["baseline_release"]
+        else:
+            # The profile's kernel may have been replaced since onboarding.
+            pending["baseline_release"] = text("proc/sys/kernel/osrelease")
         if link:
             pending["batch"] = link["batch"]
         else:
@@ -547,6 +590,19 @@ def stage_helper(paths, source, lap):
     sync(helper)
 
 
+def _arming_release(boot):
+    """Recover pre-upgrade receipts only from the exact boot that armed the lap."""
+    key = boot.replace("-", "")
+    require(re.fullmatch("[0-9a-f]{32}", key), "Missing baseline boot identity.")
+    log = subprocess.run([str(ROOT / "usr/bin/journalctl"), "--system", "--no-pager", "-o", "cat",
+                          "_BOOT_ID=" + key, "_TRANSPORT=kernel", "-g", "^Linux version "],
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    match = re.fullmatch(r"Linux version (\S+) .*", log.stdout.rstrip("\n"))
+    require(log.returncode == 0 and match and "-testlap-" not in match[1],
+            "Cannot verify the original non-trial kernel from its boot journal.")
+    return match[1]
+
+
 def manual_handoff(name, expected_boot, group):
     """Fresh authorization, not an extension of the running kernel's approval."""
     paths = Paths(name)
@@ -569,9 +625,15 @@ def manual_handoff(name, expected_boot, group):
             and returned["trial_path"] == data["machine"]["trial_path"],
             "The running trial did not restore this Mac's boot setup.")
     baseline = json.loads((paths.state / "baseline.json").read_bytes())
-    require(baseline.get("health", {}).get("release") == data["machine"]["normal"]["release"],
-            "The daily baseline is missing or for a different kernel. Return to normal first.")
-    return returned, baseline
+    normal = data["machine"]["normal"]
+    release = baseline.get("health", {}).get("release")
+    require(release, "The saved health baseline is missing.")
+    if "baseline_release" not in returned:
+        returned["baseline_release"] = (normal["release"] if release == normal["release"]
+                                        else _arming_release(returned["boot_id"]))
+    require(release == returned["baseline_release"],
+            "The saved baseline does not match the kernel that armed the trial.")
+    return returned, baseline, normal
 
 
 def queue(first, items, from_stay=None):
@@ -586,7 +648,7 @@ def queue(first, items, from_stay=None):
     running = text("proc/device-tree/chosen/testlap,lap") or None
     returned = None
     if from_stay:
-        returned, saved = manual_handoff(*from_stay, group)
+        returned, saved, normal = manual_handoff(*from_stay, group)
         require(running not in order, "The running trial cannot be queued again.")
     else:
         require(not running, "A running trial requires a verified manual handoff.")
@@ -599,8 +661,8 @@ def queue(first, items, from_stay=None):
                 f"{paths.id} was installed by another user. First: testlap remove {paths.id}")
         if running:
             lap, _ = checked(paths, manifest)
-            require(lap["machine"]["normal"]["release"] == saved["health"]["release"],
-                    "The new trial has a different daily kernel. Return to normal first.")
+            require(lap["machine"]["normal"] == normal,
+                    "The new trial uses a different boot profile. Return to normal first.")
             facts = {key: saved[key] for key in lap["checks"] if key in saved and key != "dock"}
             if "dock" in lap["checks"]:
                 facts["dock"] = json.loads(read_small(Path(baseline)))["dock"]
@@ -673,6 +735,12 @@ def advance(root, lap_id):
 def clear(paths):
     """Delete everything but the results. Each step can be repeated; the note goes last."""
     note = paths.read_note()
+    folders = [paths.unpacked, paths.lib]
+    if note["release"] is not None:
+        modules = _trial_modules(paths, note["release"])
+        folders += [modules, modules.parent / ".old" / modules.name]
+    else:
+        _protect_lap(paths)
     wants = [p for d in paths.units.glob("*.wants") for p in d.glob(f"testlap-{paths.id}-*.service")]
     units = [*wants, *paths.units.glob(f"testlap-{paths.id}-*.service*"), *paths.keep.parent.glob(paths.keep.name + "*")]
     for path in units:
@@ -681,10 +749,6 @@ def clear(paths):
     program("systemctl", "daemon-reload")
     for path in (paths.uki, paths.uki.with_name(paths.uki.name + ".new")):
         path.unlink(missing_ok=True)
-    folders = [paths.unpacked, paths.lib]
-    if note["release"]:
-        # The second is where Arch's clean-up puts a module folder that no package owns.
-        folders += [paths.modules(note["release"]), ROOT / "usr/lib/modules/.old" / note["release"]]
     for path in folders + [p for p in paths.state.iterdir() if p.is_dir() and not p.name.startswith("results")]:
         if path.exists():
             shutil.rmtree(path)
@@ -705,6 +769,7 @@ def remove_empty(*folders):
 
 
 def remove(paths):
+    _protect_lap(paths)
     note = paths.read_note()
     if not note:    # a power cut at the very start of install, or end of remove, can leave these
         paths.note.with_name(paths.note.name + ".new").unlink(missing_ok=True)

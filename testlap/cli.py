@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from . import bundle, checks, itinerary, machine, report, source
+from . import bundle, checks, itinerary, machine, promotion, report, source
 from .common import Refuse, lap_dir, read_json, require, sha256, state_dir, write_json
 
 HOME = Path(__file__).resolve().parent.parent
@@ -194,9 +194,11 @@ def run(args):
         require(current == view["running"] and args.lap == first and manual_ready(RESULTS / current),
                 "Finish the manual lap, then explicitly name the new first lap. See testlap resume.")
         items.extend(("--from-stay", current, Path("/proc/sys/kernel/random/boot_id").read_text().strip()))
-        facts = read_json(lap_dir(current) / "baseline.json")
+        facts = read_json(RESULTS / current / "baseline.json")
         facts.pop("dock", None)
-        print("Reusing the saved daily baseline. The system will verify the completed handoff before installation.")
+        release = facts.get("health", {}).get("release")
+        require(release, "The saved health baseline is missing.")
+        print(f"Reusing the {release} baseline. The system will verify its origin and the completed handoff.")
     for step in steps:
         lap = lap_dir(step["id"])
         manifest = lap / "bundle/lap.json"
@@ -207,8 +209,6 @@ def run(args):
         baseline = lap / "baseline.json"
         missing = [name for name in data["checks"] if name not in facts]
         if current:
-            require(facts.get("health", {}).get("release") == data["machine"]["normal"]["release"],
-                    "Missing or mismatched daily baseline. Return to your normal kernel first.")
             modules = checks.modules()
             require(not any(n != "dock" and hasattr(modules[n], "baseline") for n in missing),
                     "A new check needs a fresh daily baseline. Return to your normal kernel first.")
@@ -280,10 +280,17 @@ def show_report(args):
     require((out / "result.json").is_file(), f"{lap.name} has no result yet. See: testlap status")
     shutil.copytree(out, lap / "results", dirs_exist_ok=True)
     result = read_json(out / "result.json")
-    print(report.row(result, data) if args.row else report.text(result, data))
+    if args.row:
+        baseline = out.parent / "baseline.json"
+        saved = read_json(baseline) if baseline.is_file() else {}
+        print(report.row(result, data, saved.get("health", {}).get("release")))
+    else:
+        print(report.text(result, data))
     if not args.row:
         print(f"\nLogs: {lap / 'results'}\nHardware row to review: testlap report {lap.name} --row")
-        if running_lap() == lap.name:
+        if (out.parent / "promoted.json").exists():
+            print(promotion.RETAINED)
+        elif running_lap() == lap.name:
             print("Restart into your normal system before removing this kernel.")
         else:
             print(f"Remove the test kernel: testlap remove {lap.name}")
@@ -431,6 +438,8 @@ def status(args):
 def root_action(name, done):
     def action(args):
         lap = pick(args.lap, ready=True)
+        if name == "remove":
+            require(not (RESULTS / lap.name / "promoted.json").exists(), promotion.RETAINED)
         as_root(f"Testlap: {name} {lap.name}", name, lap.name)
         print(done.format(lap.name))
         return 0
@@ -476,6 +485,11 @@ def main(argv=None):
                           help="cycle two external DisplayPort outputs before login, then restart automatically")
     p = command("next", advance, "Finish an interactive check and arm its already approved successor")
     p.add_argument("lap", help="expected next lap ID")
+    p = command("promote", promotion.promote, "Offer the running final --stay lap to your daily boot manager")
+    p.add_argument("lap", help="exact ID of the running lap")
+    p.add_argument("--manager", required=True, type=Path, help="absolute path to the trusted promotion executable")
+    p.add_argument("--name", required=True, help="configuration name for your daily boot manager")
+    p.add_argument("--check", action="store_true", help="prepare and validate only; do not change the boot setup")
     for name, action, text in (
             ("run", run, "Stage the remaining planned laps together, or one named lap without a plan"),
             ("cancel", root_action("cancel", "{0} is cancelled. The next start is your normal system.\n"
