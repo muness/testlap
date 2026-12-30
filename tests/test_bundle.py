@@ -146,7 +146,7 @@ class MakeTest(unittest.TestCase):
         plan.unlink()
         found = dict(repo=None, pr=None, commit=COMMIT, title="Local test", base=None, files=["drivers/gpu/foo.c"])
         self.put(local / "build/build.json", json.dumps({**self.built, "origin": "local", "run_url": None}).encode())
-        argv = ["rev", "HEAD", "--stay", "--source", str(local.parent), "--approve"]
+        argv = ["rev", "HEAD", "--full", "--stay", "--source", str(local.parent), "--approve"]
         with (mock.patch.object(cli.machine, "load", return_value=self.machine),
               mock.patch.object(cli.source, "resolve_local", return_value=found),
               mock.patch.object(cli.source, "pick_dtb", return_value=local / "build/board.dtb"),
@@ -187,20 +187,49 @@ class MakeTest(unittest.TestCase):
             self.assertEqual(data["machine"]["normal"]["cmdline"], original)
             self.assertIn("systemd.unit=multi-user.target", (self.lap / "bundle/cmdline").read_text().split())
 
+    def test_local_profiles_and_cache_discovery(self):
+        found = dict(json.loads((self.lap / "plan.json").read_text())["source"], state="OPEN", author="a")
+        local = dict(found, repo=None, pr=None)
+        with (mock.patch.object(cli.machine, "load", return_value=self.machine),
+              mock.patch.object(cli.source, "resolve", return_value=found),
+              mock.patch.object(cli.source, "resolve_local", return_value=local),
+              mock.patch.object(cli.source, "find_build", return_value=None),
+              mock.patch.object(cli.source, "pick_dtb"),
+              mock.patch.object(cli.os, "geteuid", return_value=1000),
+              redirect_stdout(io.StringIO())):
+            for command, flags, installed, name, cache in (
+                    (["rev", "HEAD"], [], ("ccache", "sccache"), "rev-dist", "sccache"),
+                    (["pr", "7648"], [], ("ccache",), "pr7648-dist", "ccache"),
+                    (["pr", "7648"], ["--build-here"], (), "pr7648-dist", None),
+                    (["rev", "HEAD"], ["--compiler-cache", "none"], ("sccache",), "rev-dist", None),
+                    (["rev", "HEAD"], ["--full"], ("sccache",), "rev", "sccache")):
+                with self.subTest(command=command, flags=flags), tempfile.TemporaryDirectory() as folder:
+                    path = Path(folder)
+                    for tool in installed:
+                        (path / tool).touch(mode=0o755)
+                    with (mock.patch.dict(os.environ, PATH=folder),
+                          mock.patch.object(cli, "lap_dir", side_effect=lambda n: path / n),
+                          mock.patch.object(cli.source, "build_local", side_effect=self.local_build)):
+                        self.assertEqual(cli.main(command + ["--approve", COMMIT] + flags), 0)
+                    lap = path / f"{name}-{COMMIT[:8]}"
+                    data = json.loads((lap / "bundle/lap.json").read_text())
+                    self.assertEqual(data["source"]["fast"], name.endswith("-dist"))
+                    self.assertEqual(json.loads((lap / "build/build.json").read_text())["compiler_cache"], cache)
+
+    def local_build(self, lap, commit, *, fast, compiler_cache, **kwargs):
+        release = f"7.4.0-testlap-{lap.name}"
+        image = (self.lap / "build/Image").read_bytes().replace(RELEASE.encode(), release.encode())
+        self.put(lap / "build/Image", image)
+        self.put(lap / "build/modules.tar.zst", b"modules")
+        self.put(lap / "build/board.dtb", device_tree())
+        self.put(lap / "build/build.json", json.dumps({
+            **self.built, "commit": commit, "release": release, "origin": "local", "run_url": None,
+            "fast": fast, "compiler_cache": compiler_cache}).encode())
+
     def test_fast_pr_and_ci_builds_of_one_commit_are_separate(self):
         found = dict(json.loads((self.lap / "plan.json").read_text())["source"], state="OPEN", author="a")
         record = self.lap / "build/build.json"
         record.unlink()
-
-        def build_local(lap, commit, *, fast, compiler_cache, **kwargs):
-            release = f"7.4.0-testlap-{lap.name}"
-            image = (self.lap / "build/Image").read_bytes().replace(RELEASE.encode(), release.encode())
-            self.put(lap / "build/Image", image)
-            self.put(lap / "build/modules.tar.zst", b"modules")
-            self.put(lap / "build/board.dtb", device_tree())
-            self.put(lap / "build/build.json", json.dumps({
-                **self.built, "commit": commit, "release": release, "origin": "local", "run_url": None,
-                "fast": fast, "compiler_cache": compiler_cache}).encode())
 
         argv = ["pr", "7648", "--approve", COMMIT, "--compiler-cache", "ccache"]
         with (mock.patch.object(cli.machine, "load", return_value=self.machine),
@@ -208,7 +237,7 @@ class MakeTest(unittest.TestCase):
               mock.patch.object(cli.source, "pick_dtb"),
               mock.patch.object(cli.source, "find_build", return_value=self.built) as find,
               mock.patch.object(cli.source, "fetch", side_effect=lambda lap, build: record.write_text(json.dumps(build))),
-              mock.patch.object(cli.source, "build_local", side_effect=build_local),
+              mock.patch.object(cli.source, "build_local", side_effect=self.local_build),
               mock.patch.object(cli, "lap_dir", side_effect=lambda name: self.lap.parent / name),
               mock.patch.object(cli.os, "geteuid", return_value=1000),
               redirect_stdout(io.StringIO())):
@@ -231,7 +260,7 @@ class MakeTest(unittest.TestCase):
             collision = COMMIT[:8] + "a" * 32
             for name, flags, changes, reason in (
                     ("rev-dist-0123abcd", ["--fast"], {}, "profile"),
-                    ("rev-0123abcd", [], {"fast": True}, "profile"),
+                    ("rev-0123abcd", ["--full"], {"fast": True}, "profile"),
                     ("rev-dist-0123abcd", ["--fast"],
                      {"fast": True, "commit": collision, "built_commit": collision}, "commit")):
                 lap = self.lap.with_name(name)

@@ -98,11 +98,6 @@ def prepare(args):
         prefix = f"pr{args.number}"
         print(f"#{args.number} {found['title']}\nby {found['author']}")
     commit = found["commit"]
-    if args.fast:
-        prefix += "-dist"
-        print("Fast build: Aurora's distribution config covers fewer drivers than the broad CI build.")
-    lap = lap_dir(f"{prefix}-{commit[:8]}")
-    plan = lap / "plan.json"
     names = checks.select(found["files"])
     if args.dock:
         names.insert(0, "dock")
@@ -113,6 +108,20 @@ def prepare(args):
         bundle.dock_cmdline(profile["normal"]["cmdline"])
     print(f"Commit: {commit}\nChecks: {', '.join(names)}")
     require(args.approve is None or args.approve == commit, "The commit is not the full SHA you approved.")
+    # Exact CI artifacts use the broad lap name. Resolve that before choosing
+    # the local profile, but don't query Actions for an unapproved preview.
+    lap = lap_dir(f"{prefix}-{commit[:8]}")
+    build = None
+    fast = args.fast is not False
+    if not local and not args.build_here and args.fast is not True:
+        if (lap / "build/build.json").is_file():
+            fast = False
+        elif args.approve or (lap / "plan.json").is_file():
+            build = source.find_build(found["repo"], commit)
+            fast = fast and build is None
+    if fast:
+        lap = lap_dir(f"{prefix}-dist-{commit[:8]}")
+    plan = lap / "plan.json"
     if plan.is_file():
         previous = read_json(plan)["source"]
         require(previous["commit"] == commit and previous["repo"] == found["repo"],
@@ -126,19 +135,27 @@ def prepare(args):
     if cached is not None:
         require(cached["commit"] == commit == cached.get("built_commit", commit),
                 f"The cached build for {lap.name} is not of the commit you chose.")
-        require(cached.get("fast", False) is args.fast,
+        require(cached.get("fast", False) is fast,
                 f"The cached build for {lap.name} uses a different build profile.")
+    if fast:
+        print("Fast build: Aurora's distribution config covers fewer drivers. Use --full for the broad config.")
     write_json(plan, {
         "source": {k: found[k] for k in ("repo", "pr", "commit", "title", "base", "files")},
         "checks": names, "stay": args.stay})
     if cached is None:
-        build = None if local or args.fast or args.build_here else source.find_build(found["repo"], commit)
         if build:
             source.fetch(lap, build)
         else:
+            cache = args.compiler_cache
+            if cache is None:
+                cache = next((name for name in ("sccache", "ccache") if shutil.which(name)), None)
+                if not cache:
+                    print("No sccache or ccache on PATH. Building without a compiler cache.")
+            elif cache == "none":
+                cache = None
             print("Building the kernel on this Mac. This takes a while.")
             source.build_local(lap, commit, source=args.source, jobs=args.jobs, repo=found["repo"],
-                               fast=args.fast, compiler_cache=args.compiler_cache)
+                               fast=fast, compiler_cache=cache)
         cached = read_json(record)
     release = cached["release"]
     require(not source.release_installed(release),
@@ -445,11 +462,13 @@ def main(argv=None):
     for p in (pr, rev):
         p.add_argument("--approve", metavar="COMMIT", help="full commit approved for this build")
         p.add_argument("--jobs", type=int)
-        p.add_argument("--fast", action="store_true",
-                       help="build locally with Aurora's distribution config instead of the broader CI config")
-        p.add_argument("--compiler-cache", choices=("ccache", "sccache"),
-                       help="use an installed cache for local C compilation only; keeps CI downloads enabled. "
-                            "Switching caches triggers a rebuild on the next local compile")
+        profile = p.add_mutually_exclusive_group()
+        profile.add_argument("--fast", action="store_true", default=None,
+                             help="force a local Aurora distribution build (default for local builds)")
+        profile.add_argument("--full", action="store_false", dest="fast",
+                             help="use the broader CI configuration instead of the local distribution default")
+        p.add_argument("--compiler-cache", choices=("sccache", "ccache", "none"),
+                       help="local C builds default to sccache, then ccache if installed. Use none to disable")
         p.add_argument("--limit", type=int, default=300, metavar="SECONDS", help="longest time the checks may take")
         mode = p.add_mutually_exclusive_group()
         mode.add_argument("--stay", action="store_true", help="stay on the test kernel after checks until you restart")

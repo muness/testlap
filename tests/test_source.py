@@ -164,7 +164,7 @@ class LocalRevision(Temp):
             broad.mkdir()
             previous = broad / ".config"
             previous.write_text("keep this build")
-            with self.assertRaisesRegex(Refuse, "without --fast"):
+            with self.assertRaisesRegex(Refuse, "with --full"):
                 source.configure("rev-dist-" + self.root[:8], self.root, self.checkout, repo=None,
                                  progress=lambda _: None, fast=True)
             self.assertEqual(previous.read_text(), "keep this build")

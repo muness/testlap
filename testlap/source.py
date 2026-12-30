@@ -495,7 +495,7 @@ def distribution_config(configs, make):
     """Use the approved tree's distribution recipe, not the host's currently loaded modules."""
     targets = ("aurora_dist_defconfig", "asahi.config", "aurora-dist.config")
     missing = [name for name in targets if not (configs / name).is_file()]
-    require(not missing, f"This commit lacks {', '.join(missing)}. Try again without --fast.")
+    require(not missing, f"This commit lacks {', '.join(missing)}. Try again with --full.")
     make(*targets)
     # As in Aurora's distribution check, the last fragment wins, including explicit exclusions.
     wanted = {}

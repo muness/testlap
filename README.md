@@ -78,7 +78,8 @@ Testlap shows the author, commit and selected checks. After you approve, the age
 `--approve FULL_COMMIT` using that exact SHA. **Only approve code you trust.** A local build runs the
 commit's build scripts as your user. A kernel you boot has full control of the Mac. A one-time boot isn't a sandbox.
 
-Testlap looks for a build of that exact commit from GitHub Actions. If it can't find one, it builds locally.
+Testlap looks for a build of that exact commit from GitHub Actions. If it can't find one, it builds locally
+with Aurora's smaller distribution configuration and an installed compiler cache.
 Allow **40 GiB free** for the first local build. See [build options](#build-options) if space or time is tight.
 
 When you see `prepared`, nothing is installed. Note the printed lap name, for example `pr7347-8fb3820f`.
@@ -213,20 +214,24 @@ Keep the hardware and test steps the same.
 
 ## Build options
 
-Testlap reuses previous build work automatically. For local builds you'll need a kernel toolchain including
+Local builds default to Aurora's smaller distribution configuration (`-dist-` lap names).
+They use `sccache` if installed, otherwise `ccache`, otherwise just Make's incremental objects.
+The two profiles keep separate objects. Keep the profile and cache consistent across comparisons.
+For local builds you'll need a kernel toolchain including
 Clang/LLVM, Rust with `rust-src`, `bindgen` and `pahole`. Testlap lists missing tools before compiling.
 
 | Option | When to use it |
 | --- | --- |
 | `pr NUMBER --build-here` | Build the PR locally even if GitHub has a matching build. |
-| `--fast` | Build locally with that commit's smaller Aurora distribution configuration. It runs the same checks but includes fewer drivers than the broad CI configuration. It has a separate build cache and `-dist-` lap name. |
-| `--compiler-cache sccache` or `--compiler-cache ccache` | Use an installed compiler cache for local C builds. This alone doesn't bypass GitHub builds. Keep the same wrapper across builds to avoid recompiling. |
+| `--fast` | Force a local distribution build even when a PR has a matching GitHub build. |
+| `--full` | Use broader CI coverage when the distribution configuration lacks the driver or the commit predates that configuration. |
+| `--compiler-cache sccache`, `ccache` or `none` | Pin a cache for local C builds or explicitly disable it. This doesn't bypass GitHub builds. |
 | `--jobs 4` | Limit parallel build jobs on a busy Mac. |
 
-For example, with `sccache` installed:
+For example, to build a PR locally with the broader configuration and no compiler cache:
 
 ```sh
-bin/testlap rev HEAD --source ~/src/linux --fast --compiler-cache sccache --stay
+bin/testlap pr NUMBER --build-here --full --compiler-cache none
 ```
 
 ## For contributors

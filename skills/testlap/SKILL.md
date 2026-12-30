@@ -73,14 +73,16 @@ Check open work, reviews and the requested hardware, failure sequence and pass c
   Record `git rev-parse FETCH_HEAD` immediately. Replay only the intended series onto that base
   on an isolated branch. Finish tests, human DCO sign-offs and commit signing **before** hardware.
   Prove the regression on the base and run the affected tests and their callers on the candidate.
-  Check the full base-to-head diff, including config and DT changes. Pin `HEAD=$(git rev-parse HEAD)`
-  in the Linux checkout. Build `testlap rev "$HEAD" --source "$PWD" --approve "$HEAD" --stay`
-  for a desktop trial. Publish that exact head, not a later cherry-pick, squash or amended commit.
+  Check the full base-to-head diff, including config and DT changes. Pin `sha=$(git rev-parse HEAD)`
+  in the Linux checkout. For a local desktop trial, build:
+  `testlap rev "$sha" --source "$PWD" --approve "$sha" --stay`.
+  Publish that exact head, not a later cherry-pick, squash or amended commit.
 - **Someone else's PR:** check `gh pr view NUMBER -R aurora-silicon/linux --json state,headRefOid,title,author`.
   Confirm it is open. Obtain approval for that exact head as below. Use `testlap pr`, not the
   synthetic merge ref. Do not rebase another author's work or substitute a combined kernel.
-- Use the normal CI configuration unless the request specifies otherwise. No experimental flags,
-  debug patches, alternate userspace fixes or unrelated PRs. Check the prepared `bundle/cmdline`,
+- For local builds use the fast profile and compiler cache below unless the requested coverage
+  requires otherwise. Neither is an experimental kernel flag. No experimental boot or module
+  options, debug patches, alternate userspace fixes or unrelated PRs. Check `bundle/cmdline`,
   build record and `bundle/lap.json` under `${XDG_DATA_HOME:-$HOME/.local/share}/testlap/laps/LAP/`.
   Match source and built SHA, release, profile and checks. Disclose non-default arguments including
   Testlap's panic/watchdog safety settings; don't remove safeguards. Check live `/proc/cmdline`
@@ -107,10 +109,14 @@ Check open work, reviews and the requested hardware, failure sequence and pass c
    disk unlock may still be required. Never combine this with an undocked boot instruction.
    Compare `testlap report LAP` and the saved dock facts (controllers, readback, boot vs exercise events)
    for every candidate. Do not infer visible pixels, tunnel replacement, or desktop behavior from a modeset.
-   `pr` prefers exact CI builds unless given `--build-here` or `--fast`. On either command, `--fast` opts into
-   a local Aurora distribution build with narrower coverage than CI. Use the printed `prNUMBER-dist-HASH` or
-   `rev-dist-HASH` name. Keep the same profile and cache across comparisons. `--compiler-cache ccache` or
-   `--compiler-cache sccache` uses a trusted installed wrapper only for local builds; `--jobs N` sets parallelism.
+   For `pr`, prefer an exact CI artifact when available. `--fast` forces a local build.
+   Local builds default to the fast Aurora distribution config and automatically select `sccache`,
+   then `ccache` if installed. If neither is available, say so. Make's incremental objects are not
+   a compiler cache. `--compiler-cache none` disables the wrapper.
+   Use `--full` for missing coverage, an explicit CI-config request or to match an existing
+   control. Explain exceptions before building. Keep the profile and wrapper constant across a comparison.
+   Verify `fast`, `compiler_cache` and the relevant config symbols in the build record and `build/config`.
+   Use the printed `prNUMBER-dist-HASH` or `rev-dist-HASH` for fast laps. `--jobs N` sets parallelism.
 3. Record each lap's reboot conditions as above. Give each `--stay` lap a specific task and what to observe:
    `bin/testlap prompt LAP --message 'Connect the dock and check both displays.'`
    For a comparison, use `testlap plan 'FIRST=Control' 'SECOND=Fix'` with the actual lap IDs.

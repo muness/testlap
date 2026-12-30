@@ -56,10 +56,11 @@ System paths, all root-owned:
 - `/usr/lib/modules/<release>`: the build's modules; refused if the release is already installed
 
 `<id>` is `pr<number>-<first 8 of commit>`, or `rev-<first 8>`: `[a-z0-9-]`, at most 24 characters.
-`--fast` inserts `dist-` before the hash and gives the local kernel a distinct release. Both profiles share
+The default local profile inserts `dist-` before the hash and gives the kernel a distinct release.
+`--full` and downloaded CI builds use the unsuffixed profile. Both profiles share
 a source checkout but keep separate objects: `objects` for `aurora_defconfig`, `objects-dist` for the approved
 commit's `aurora_dist_defconfig asahi.config aurora-dist.config`. The manifest records the build's profile;
-older manifests without `source.fast` count as default builds.
+older manifests without `source.fast` count as broad builds.
 
 ## machine.json
 
