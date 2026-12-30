@@ -52,9 +52,9 @@ def modules():
 
 
 def select(files):
-    """Names of the checks for a change to these files: the general ones first."""
-    found = [m for m in modules().values()
-             if not m.PATHS or any(fnmatchcase(f, p) for f in files for p in m.PATHS)]
+    """An empty tuple means general; None requires explicit consent, regardless of PR paths."""
+    found = [m for m in modules().values() if m.PATHS is not None
+             and (not m.PATHS or any(fnmatchcase(f, p) for f in files for p in m.PATHS))]
     return [m.NAME for m in sorted(found, key=lambda m: (bool(m.PATHS), m.NAME))]
 
 
@@ -83,7 +83,7 @@ def run_all(names, machine, lap, out, root, baseline, deadline, log):
     General checks run last, with their time set aside, so that they also see what the others left behind.
     """
     found, done = modules(), {}
-    general = [n for n in names if n in found and not found[n].PATHS]
+    general = [n for n in names if n in found and found[n].PATHS == ()]
     order = [n for n in names if n not in general] + general
     for i, name in enumerate(order):
         module, start = found.get(name), time.monotonic()

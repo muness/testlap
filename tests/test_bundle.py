@@ -163,6 +163,30 @@ class MakeTest(unittest.TestCase):
             self.assertEqual(manifest["checks"], ["health"])
             self.assertIn(b"chosen.testlap,lap=rev-0123abcd\n", (local / "bundle/stage2.bin").read_bytes())
 
+    def test_dock_target_only_for_explicit_unattended_trial(self):
+        found = dict(json.loads((self.lap / "plan.json").read_text())["source"], state="OPEN", author="a")
+        argv = ["pr", "7648", "--approve", COMMIT, "--dock"]
+        with (mock.patch.object(cli.machine, "load", return_value=self.machine),
+              mock.patch.object(cli.source, "resolve", return_value=found),
+              mock.patch.object(cli.source, "pick_dtb"),
+              mock.patch.object(cli, "lap_dir", return_value=self.lap),
+              mock.patch.object(cli.os, "geteuid", return_value=1000),
+              redirect_stdout(io.StringIO()), mock.patch("sys.stderr", new=io.StringIO())):
+            with self.assertRaises(SystemExit):
+                cli.main(argv + ["--stay"])
+            self.assertEqual(cli.main(argv + ["--limit", "100"]), 1)
+            original = self.machine["normal"]["cmdline"]
+            for extra in (" -- init", " systemd.unit=graphical.target"):
+                self.machine["normal"]["cmdline"] = original + extra
+                self.assertEqual(cli.main(argv), 1)
+            self.machine["normal"]["cmdline"] = original
+            self.assertEqual(cli.main(argv), 0)
+            data = json.loads((self.lap / "bundle/lap.json").read_text())
+            self.assertEqual(data["checks"], ["dock", "health"])
+            self.assertFalse(data["stay"])
+            self.assertEqual(data["machine"]["normal"]["cmdline"], original)
+            self.assertIn("systemd.unit=multi-user.target", (self.lap / "bundle/cmdline").read_text().split())
+
     def test_fast_pr_and_ci_builds_of_one_commit_are_separate(self):
         found = dict(json.loads((self.lap / "plan.json").read_text())["source"], state="OPEN", author="a")
         record = self.lap / "build/build.json"

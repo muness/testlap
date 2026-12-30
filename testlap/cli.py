@@ -104,6 +104,13 @@ def prepare(args):
     lap = lap_dir(f"{prefix}-{commit[:8]}")
     plan = lap / "plan.json"
     names = checks.select(found["files"])
+    if args.dock:
+        names.insert(0, "dock")
+        modules = checks.modules()
+        # Include shutdown grace, plus margin for startup and saving results before the alarm.
+        minimum = sum(modules[n].SECONDS + checks.GRACE for n in names) + 30
+        require(args.limit >= minimum, f"These dock checks need --limit {minimum} or more.")
+        bundle.dock_cmdline(profile["normal"]["cmdline"])
     print(f"Commit: {commit}\nChecks: {', '.join(names)}")
     require(args.approve is None or args.approve == commit, "The commit is not the full SHA you approved.")
     if plan.is_file():
@@ -141,6 +148,8 @@ def prepare(args):
     print(f"\n{lap.name} is prepared. Nothing is installed yet.")
     if args.stay:
         print("Interactive lap: wait for 'ready for manual testing' in testlap status before using the desktop.")
+    elif args.dock:
+        print(itinerary.DOCK_SETUP)
     print(f"Next: testlap run {lap.name}")
     return 0
 
@@ -175,6 +184,11 @@ def run(args):
         missing = [name for name in data["checks"] if name not in facts]
         if missing:
             facts.update(checks.baseline(missing, data["machine"], Path("/")))
+        if "dock" in data["checks"]:
+            from .checks import dock
+            require(dock.valid_baseline(facts.get("dock")),
+                    "Connect the Thunderbolt dock and exactly two external DP displays on one card "
+                    "on your normal kernel. Testlap needs readable monitor and router identities. Nothing armed.")
         write_json(baseline, {k: facts[k] for k in data["checks"] if k in facts})
         items.extend(("--item", lap.name, manifest.parent, digest, baseline))
     order = " → ".join(s["id"] for s in steps)
@@ -420,7 +434,10 @@ def main(argv=None):
                        help="use an installed cache for local C compilation only; keeps CI downloads enabled. "
                             "Switching caches triggers a rebuild on the next local compile")
         p.add_argument("--limit", type=int, default=300, metavar="SECONDS", help="longest time the checks may take")
-        p.add_argument("--stay", action="store_true", help="stay on the test kernel after checks until you restart")
+        mode = p.add_mutually_exclusive_group()
+        mode.add_argument("--stay", action="store_true", help="stay on the test kernel after checks until you restart")
+        mode.add_argument("--dock", action="store_true",
+                          help="cycle two external DisplayPort outputs before login, then restart automatically")
     p = command("next", advance, "Finish an interactive check and arm its already approved successor")
     p.add_argument("lap", help="expected next lap ID")
     for name, action, text in (

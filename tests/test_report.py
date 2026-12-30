@@ -118,6 +118,13 @@ class Report(unittest.TestCase):
         self.assertNotIn("with nobody at the Mac", row)
         self.assertIn("commit at " + COMMIT[:12], report.text(result(HEALTH), data))
 
+    def test_explicit_dock_cannot_be_skipped_or_claim_hotplug(self):
+        trial = lap("health", "dock", "bluetooth_sleep")
+        skipped = result(HEALTH, check("dock", "skip"), BLUETOOTH)
+        self.assertFalse(bot_counts(report.row(skipped, trial)))
+        passed = result(HEALTH, check("dock", "pass"), BLUETOOTH)
+        self.assertIn("not a physical reconnect", report.row(passed, trial))
+
     def test_private_things_stay_out_of_the_row(self):
         private = ["wren", "robin", "3c:22:fb:01:02:03", "fe80::1c2d:3e4f", "192.168.1.20", "C02XK0ABJGH5", "/home/robin",
                    "0a1b2c3d-1111-2222-3333-444455556666"]

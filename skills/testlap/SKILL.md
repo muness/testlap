@@ -65,6 +65,13 @@ Only request a particular session when the tester asks and the agent supports it
    their approval for that exact commit. It is someone else's code with full control of their Mac.
    For a local kernel use `testlap rev REV --source CHECKOUT --approve FULL_COMMIT` with the exact agreed revision.
    Only committed changes are built. Add `--stay` to either preparation command for a hands-on trial.
+   For a two-screen dock routing comparison, prefer `--dock` on **each** `pr` or `rev` instead.
+   It boots to the console, not a graphical login. Keep the same Thunderbolt dock and two external DP
+   monitors on one card connected from normal-kernel baseline through return. Warn that screens cycle.
+   Run the full ordered plan in one authorization. No login, replug, agent or `next` between these boots;
+   disk unlock may still be required. Never combine this with an undocked boot instruction.
+   Compare `testlap report LAP` and the saved dock facts (controllers, readback, boot vs exercise events)
+   for every candidate. Do not infer visible pixels, tunnel replacement, or desktop behavior from a modeset.
    `pr` prefers exact CI builds unless given `--build-here` or `--fast`. On either command, `--fast` opts into
    a local Aurora distribution build with narrower coverage than CI. Use the printed `prNUMBER-dist-HASH` or
    `rev-dist-HASH` name. Keep the same profile and cache across comparisons. `--compiler-cache ccache` or

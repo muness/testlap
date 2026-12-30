@@ -61,6 +61,28 @@ class Queue(RootTest):
             self.assert_put_back(None)
         cli.running_lap.return_value = name
 
+    def test_dock_batch_refuses_missing_baseline_then_advances_after_routing_failure(self):
+        for name in (LAP, SECOND):
+            path = common.lap_dir(name) / 'bundle/lap.json'
+            common.write_json(path, {**common.read_json(path), 'checks': ['dock', 'health']})
+        self.assertEqual(cli.main(['run']), 1)
+        self.assertFalse(self.actions)
+        self.assertIn('Thunderbolt dock', self.errors.getvalue())
+        before = {'monitors': {'card1-DP-3': 'a' * 64, 'card1-DP-6': 'b' * 64}, 'routers': {'1-1': 'c' * 64}}
+        checks.baseline.return_value['dock'] = before
+        self.assertEqual(cli.main(['run']), 0, self.errors.getvalue())
+        self.assertEqual(len(self.actions), 1)
+        for name, status in ((LAP, 'fail'), (SECOND, 'pass')):
+            self.enter(name)
+            checks.run_all.return_value = [{'name': 'dock', 'status': status}, {'name': 'health', 'status': 'pass'}]
+            with self.member(name):
+                self.boot('lap')
+                self.assertEqual(self.result()['checks'][0]['status'], status)
+                self.assertEqual(checks.run_all.call_args.args[5]['dock'], before)
+        self.assertIsNone(self.marker())
+        self.assertFalse(self.start())
+        self.assertEqual(BOOT.restart.call_count, 2)
+
     def test_three_boot_order_one_authorization_no_intermediate_normal_boot(self):
         self.add(THIRD)
         self.assertEqual(cli.main(['plan', LAP, SECOND, THIRD]), 0)

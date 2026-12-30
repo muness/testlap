@@ -105,6 +105,29 @@ bin/testlap plan 'FIRST=Control' 'SECOND=Reconnect fix'
 plans if they need different baselines. No hardware changes between automatic boots: use `--stay` on
 the preceding lap when someone needs to act. `plan --clear` forgets an inactive plan.
 
+### Compare two dock fixes without signing in
+
+Use `--dock` on `pr` or `rev` instead of `--stay`. With both screens attached, prepare the exact
+commits you reviewed, put them in order, then stage the batch from your normal kernel:
+
+```sh
+bin/testlap rev "$FIRST" --source ~/src/linux --approve "$FIRST" --dock
+bin/testlap rev "$SECOND" --source ~/src/linux --approve "$SECOND" --dock
+bin/testlap plan "rev-${FIRST:0:8}=First fix" "rev-${SECOND:0:8}=Second fix"
+bin/testlap run
+```
+
+`FIRST` and `SECOND` are full commit hashes. Keep the Thunderbolt dock and exactly two external DP
+monitors connected to the same graphics card throughout. Testlap matches their hashed identities
+against the normal boot. It needs `libdrm` and `dmesg`. Only these trial images start in console mode.
+The displays will blank briefly. Testlap enables the higher-numbered DP connector first, adds the
+other, then cycles that output while checking the first stays active. It records the controller,
+preferred mode, framebuffer, link state and kernel events. A failed modeset is useful evidence:
+the next approved kernel runs automatically. The final restart returns to the daily kernel.
+
+This checks kernel scanout, not visible pixels, the desktop's assignment policy or a cable replug.
+Use a separate `--stay` lap to confirm those.
+
 ### 2. Save your work and start the lap
 
 Follow the lap's setup **before** running this command. Testlap records which devices are present for comparison.

@@ -73,6 +73,14 @@ def compose_stage2(aura, dtb, uboot, config_lines, lap_id, partnum):
     return image
 
 
+def dock_cmdline(cmdline):
+    """Limit only this trial to the console. Never override a user-selected boot target."""
+    args = cmdline.split()
+    require("--" not in args and not any(word.startswith("systemd.unit=") for word in args),
+            "Cannot select a pre-login target: the normal kernel already specifies a target or init arguments.")
+    return cmdline + " systemd.unit=multi-user.target"
+
+
 def make(lap_dir, machine, limit):
     """Write bundle/ and its lap.json from build/ and plan.json; return the manifest digest."""
     lap_dir = Path(lap_dir)
@@ -105,7 +113,11 @@ def make(lap_dir, machine, limit):
     (new / "stage2.bin").write_bytes(stage2)
     # Aura starts a watchdog for a trial, and Linux keeps it quiet for the open_timeout. A start that gets stuck, even
     # one that waits for its disk for ever, is reset then; otherwise testlap-boot's alarm takes the watchdog over.
-    (new / "cmdline").write_text(f"{machine['normal']['cmdline']} panic=10 watchdog.open_timeout={STARTUP_MAX}\n")
+    cmdline = machine["normal"]["cmdline"]
+    if "dock" in plan["checks"]:
+        require(not plan.get("stay"), "A dock exercise needs an automatic pre-login boot.")
+        cmdline = dock_cmdline(cmdline)
+    (new / "cmdline").write_text(f"{cmdline} panic=10 watchdog.open_timeout={STARTUP_MAX}\n")
     for name in ("Image", "modules.tar.zst"):
         os.link(build / name, new / name)  # large, and the manifest catches any later change
     parts = {name: ROOT_PARTS / name for name in ("testlap-boot", "testlap-root")}

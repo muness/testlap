@@ -34,18 +34,22 @@ def verdict(result, lap):
         return "inconclusive", ENDINGS.get(result.get("ended_by"), "The lap ended before all checks were done.")
     if unclear := [title(checks, n) for n in states if states[n] not in ("pass", "skip")]:
         return "inconclusive", f"No clear answer from: {'; '.join(unclear)}."
+    if states.get("dock") == "skip":
+        return "inconclusive", "The requested pre-login dock exercise did not run."
     if any(states[n] != "pass" for n in states if n not in own) or not states:
         return "inconclusive", "The general check of the Mac could not run."
     if own and all(states[n] == "skip" for n in own):
         return "inconclusive", "The Mac is fine with this kernel, but the check for what the change does could not run."
     if not own:
         return "pass", "General check only: Testlap has no check for what this change does."
+    if "dock" in states:
+        return "pass", "Both external outputs passed the pre-login scanout check, not a physical reconnect test."
     return "pass", "The Mac works with this kernel, and the check for this change passed."
 
 
 def own_checks(lap):
     """The checks chosen for what this pull request changes, not the general ones that always run."""
-    general = {n for n, m in modules().items() if not m.PATHS}
+    general = {n for n, m in modules().items() if m.PATHS == ()}
     return [n for n in lap["checks"] if n not in general]
 
 

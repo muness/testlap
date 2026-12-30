@@ -5,6 +5,9 @@ import os
 from . import report
 from .common import lap_dir, read_json, require, state_dir
 
+DOCK_SETUP = ("Keep the Thunderbolt dock and both DP displays connected from baseline through every dock boot. "
+              "The displays will switch off and on. No sign-in or replug.")
+
 
 def path():
     return state_dir() / 'boot-plan.json'
@@ -52,6 +55,8 @@ def _step(name, spec, current, state, ready):
     task = instruction(lap) if manual else 'Leave the Mac alone. Unlock the disk if asked.'
     label = spec.get('label') or ' '.join(src['title'].split())
     conditions = setup(lap)
+    if 'dock' in data['checks']:
+        conditions['boot_setup'] = ' '.join(filter(None, (DOCK_SETUP, conditions.get('boot_setup'))))
     row = dict(id=name, label=label, current=name == current, task=task, manual=bool(manual),
                commit=src['commit'], release=data['release'], observations=[],
                boot_setup=conditions.get('boot_setup'), return_setup=conditions.get('return_setup'),
