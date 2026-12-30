@@ -32,11 +32,13 @@ normal system and reports. One boot of one build is a *lap*.
 | `root/testlap-boot` | Runs on the trial boot: return, checks, reboot |
 | `root/*.service` | Units for `testlap-boot` |
 
-For an interactive lap, `run` registers a per-lap XDG autostart entry after arming. On graphical login the
-user command `prompt` waits for the current lap's `staying.json` with this boot ID, just like `status`.
-A saved result alone is insufficient. `notify-send` displays the manual step; it never triggers a restart or
-changes the verdict. The reminder text lives in the user's `manual.txt` beside `plan.json`, outside the boot
-bundle. A successful login notification, cancellation or removal clears the autostart entry.
+The user's `boot-plan.json` names the selected laps in order, pinned to their commits. Each manual task
+lives in `manual.txt` beside `plan.json`, outside the boot bundle. Neither is a privileged input.
+`run` registers a per-lap XDG autostart entry for interactive or planned boots. On graphical login the
+window waits for the current lap's `staying.json` with this boot ID, just like `status`. A saved result
+alone is insufficient. Without GTK, `notify-send` gives the handoff once ready. A planned lap keeps its
+entry until the normal system's return login, when the plan shows the next command or the results.
+Cancellation and removal also clear the entry. The guide cannot arm, restart or change a verdict.
 
 User state is `${XDG_DATA_HOME:-~/.local/share}/testlap`, called `$STATE`:
 

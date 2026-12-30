@@ -62,14 +62,24 @@ Allow **40 GiB free** for the first local build. See [build options](#build-opti
 
 When you see `prepared`, nothing is installed. Note the printed lap name, for example `pr7347-8fb3820f`.
 Use **your** name in place of `LAP` below. `bin/testlap status` lists your laps.
-+
-+For a `--stay` lap, you can customize the desktop prompt before you run it:
-+
-+```sh
-+bin/testlap prompt LAP --message 'Check both displays before and after reconnecting the dock.'
-+```
-+
-+Testlap saves this plain text for that lap only. Preparing several laps doesn't queue them: each `run` arms one boot.
+
+For each `--stay` lap, tell the tester what to do:
+
+```sh
+bin/testlap prompt LAP --message 'Check both displays before and after reconnecting the dock.'
+```
+
+Comparing builds? Put just those laps in order, with names the tester will recognize. Replace `FIRST` and
+`SECOND` with the prepared lap IDs. Give each interactive lap its own instructions before starting.
+
+```sh
+bin/testlap plan 'FIRST=Control' 'SECOND=Reconnect fix'
+```
+
+**A plan is a checklist, not an automatic boot queue.** `bin/testlap plan` shows the current step, the next
+restart and what each test needs. `bin/testlap plan --show` opens the same guide on the desktop. After each
+lap the Mac returns to your normal kernel. Sign in there to see which command to run next. A completed boot
+is not a hardware pass. `bin/testlap plan --clear` forgets the list without cancelling an armed boot.
 
 ### 2. Save your work and start the lap
 
@@ -87,10 +97,9 @@ If prompted, unlock your disk promptly on the trial boot. You have about three m
 
 - **Automatic:** No sign-in needed. Leave the Mac alone. Checks may briefly put it to sleep or turn Bluetooth
   off and on. By default they get up to five minutes after startup. The Mac then restarts into your normal kernel.
-- **With `--stay`:** Sign in and **wait for the desktop prompt**. At sign-in, Testlap uses XDG autostart
-  and `notify-send` (libnotify) to alert you once this boot is ready. Until then the Mac may restart automatically.
-  No notification? Run `bin/testlap status` for the instructions and wait for `ready for manual testing`.
-  `bin/testlap prompt` shows the current lap's prompt again once ready.
+- **With `--stay`:** Sign in and **wait for “Ready for manual testing”**. The boot plan opens at desktop
+  sign-in (XDG autostart, GTK 4 and Python GObject). Until it says ready the Mac may restart automatically.
+  Without GTK, Testlap tries `notify-send` when ready. Without a desktop prompt, use `bin/testlap status`.
   Once ready, perform the requested test, write down what happened and restart normally when you're done.
 
 ### If the screen stays black

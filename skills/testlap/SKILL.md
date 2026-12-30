@@ -16,13 +16,15 @@ A lap boots one kernel once, checks it and returns to the normal system.
    a local Aurora distribution build with narrower coverage than CI. Use the printed `prNUMBER-dist-HASH` or
    `rev-dist-HASH` name. Keep the same profile and cache across comparisons. `--compiler-cache ccache` or
    `--compiler-cache sccache` uses a trusted installed wrapper only for local builds; `--jobs N` sets parallelism.
-3. For a prepared `--stay` lap, optionally set a plain-text reminder before arming:
+3. Give each prepared `--stay` lap a specific task, including the starting setup and what to observe:
    `bin/testlap prompt LAP --message 'Check both displays before and after reconnecting the dock.'`
+   For a comparison, use `testlap plan 'FIRST=Control' 'SECOND=Fix'` with the actual lap IDs.
+   Show `testlap plan` before arming. It lists only the selected boots, what each needs and when to restart.
    The user runs `testlap run LAP` in their own terminal, because it asks for their password, and restarts when ready.
    Each run arms one boot, not a queue. Never restart the Mac or run the root part yourself.
-   With `--stay`, sign in and wait for the desktop prompt or `ready for manual testing` in `testlap status`.
-   Until then the Mac can restart automatically. `testlap status` shows the instructions even without notifications;
-   `testlap prompt` re-shows them on the current ready desktop. The user restarts when finished.
+   With `--stay`, sign in and wait for “Ready for manual testing” in the plan window or `testlap status`.
+   Until then the Mac can restart automatically. Reopen the window with `testlap plan --show`.
+   After the user restarts, sign in to the normal kernel for the next step. A plan doesn't chain boots.
 4. After they are back: `testlap report LAP`. Tell them what passed, what failed and what was not tested.
 5. `testlap report LAP --row` prints the hardware row. Show it and post it only after they approve the text.
 

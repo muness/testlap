@@ -1,0 +1,103 @@
+from contextlib import redirect_stdout
+import io
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from testlap import cli, itinerary
+from testlap.common import Refuse, lap_dir, write_json
+
+
+FIRST, SECOND = 'rev-f0123456', 'rev-11223344'
+
+
+class BootPlan(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, XDG_DATA_HOME=tmp, XDG_CONFIG_HOME=tmp))
+        self.enterContext(patch.object(cli.os, 'geteuid', return_value=1000))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.results = Path(tmp) / 'results'
+        self.enterContext(patch.object(cli, 'RESULTS', self.results))
+        self.boot = self.enterContext(patch.object(cli, 'running_lap', return_value=None))
+        for name in (FIRST, SECOND):
+            data = dict(id=name, stay=name == FIRST, limit=180, checks=['health'], release=name,
+                        source=dict(title='Unhelpful merge title', commit=name[4:] * 5))
+            write_json(lap_dir(name) / 'bundle/lap.json', data)
+            write_json(lap_dir(name) / 'plan.json', data)
+        (lap_dir(FIRST) / 'manual.txt').write_text('Check both screens.')
+        self.assertEqual(cli.main(['plan', FIRST + '=Control', SECOND + '=Fix']), 0)
+        self.plan = itinerary.load()
+
+    def view(self):
+        return cli.boot_plan(self.plan)
+
+    def result(self, name, reason='checks'):
+        write_json(self.results / name / 'results/result.json',
+                   dict(identity='ok', reached_linux=True, release=name, commit=name[4:] * 5, ended_by=reason,
+                        checks=[dict(name='health', status='pass', title='General health')]))
+        write_json(self.results / name / 'returned.json', {})
+
+    def test_order_pending_and_login(self):
+        view = self.view()
+        self.assertEqual(view['command'], 'testlap run ' + FIRST)
+        self.assertEqual([s['label'] for s in view['steps']], ['Control', 'Fix'])
+        self.assertIn('No login', view['steps'][1]['mode'])
+        self.assertIn('Check both screens.', itinerary.text(view))
+        pending = self.results / FIRST / 'pending.json'
+        write_json(pending, {})
+        self.assertIn(FIRST, self.view()['headline'])
+        self.assertIsNone(self.view()['to_arm'])
+        pending.unlink()
+        self.result(FIRST)
+        self.boot.return_value = FIRST
+        ack = self.results / FIRST / 'staying.json'
+        write_json(ack, {'boot_id': 'old'})
+        self.assertTrue(self.view()['waiting'])
+        self.assertNotIn('Check both screens.', self.view()['detail'])
+        write_json(ack, {'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()})
+        self.assertEqual(self.view()['detail'], 'Check both screens.')
+        self.assertIn('normal kernel', self.view()['next'])
+        self.assertIsNone(self.view()['to_arm'])
+        self.assertIn('Not armed', self.view()['steps'][1]['state'])
+        self.assertEqual(cli.main(['plan', FIRST, SECOND]), 0)
+        entry = cli.login_entry(lap_dir(FIRST))
+        login = ['prompt', FIRST, '--on-login']
+        with patch.object(cli.window, 'show', side_effect=lambda snapshot: snapshot()) as show:
+            self.assertEqual(cli.main(login), 0)
+            self.assertTrue(entry.is_file())
+            self.boot.return_value = None
+            self.assertEqual(cli.main(login), 0)
+            self.assertEqual(show.call_count, 2)
+            self.assertFalse(entry.exists())
+            self.assertEqual(self.view()['command'], 'testlap run ' + SECOND)
+        self.result(SECOND)
+        self.assertIn('testlap report', self.view()['command'])
+        self.assertIn('observations', self.view()['detail'])
+
+    def test_interrupted_or_cancelled_is_not_completion(self):
+        self.result(FIRST, 'reset')
+        self.assertIn('interrupted', self.view()['headline'])
+        self.assertIsNone(self.view()['to_arm'])
+        write_json(self.results / FIRST / 'called-off.json', {})
+        self.assertIn('cancelled', self.view()['headline'])
+        self.assertIsNone(self.view()['to_arm'])
+
+    def test_pending_outside_plan_cannot_be_ignored_or_cancelled_by_clearing(self):
+        pending = self.results / 'rev-22222222/pending.json'
+        write_json(pending, {})
+        self.assertIn('outside', self.view()['headline'])
+        self.assertIsNone(self.view()['to_arm'])
+        self.assertEqual(cli.main(['plan', '--clear']), 0)
+        self.assertTrue(pending.is_file())
+        self.assertFalse(itinerary.load())
+
+    def test_duplicate_missing_active_or_changed_commit(self):
+        for names, current in (([FIRST, FIRST], None), ([SECOND], FIRST)):
+            with self.assertRaises(Refuse):
+                itinerary.selection(names, current)
+        self.plan[FIRST]['commit'] = 'another'
+        with self.assertRaisesRegex(Refuse, 'changed'):
+            self.view()

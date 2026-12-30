@@ -91,6 +91,9 @@ class MakeTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         top = Path(folder.name)
+        env = mock.patch.dict(os.environ, XDG_DATA_HOME=str(top / "data"))
+        env.start()
+        self.addCleanup(env.stop)
         self.lap = top / LAP
         self.put(self.lap / "build/Image", b"MZ".ljust(0x38, b"\0") + b"ARM\x64Linux version " + RELEASE.encode() + b" (gcc)")
         self.put(self.lap / "build/modules.tar.zst", b"modules")
@@ -246,6 +249,7 @@ class MakeTest(unittest.TestCase):
               mock.patch.object(cli, "running_lap", return_value=None) as current,
               mock.patch.object(cli.os, "geteuid", return_value=1000),
               mock.patch.object(cli.shutil, "which", side_effect=lambda name: name if name == "notify-send" else None),
+              mock.patch.object(cli.window, "show", return_value=False),
               mock.patch.object(cli.subprocess, "run") as send, redirect_stdout(io.StringIO())):
             send.return_value.returncode = 0
             self.assertEqual(cli.main(["prompt", LAP, "--message", message]), 0)
